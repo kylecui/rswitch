@@ -7,8 +7,24 @@
 #define __PROFILE_PARSER_H__
 
 #include <stdint.h>
+#include <net/if.h>
 
 #define RS_MAX_MODULE_CONFIG_PARAMS 16
+#define RS_MAX_AUX_HOOKS 32
+
+enum rs_aux_xdp_mode {
+    RS_AUX_XDP_MODE_AUTO = 0,
+    RS_AUX_XDP_MODE_NATIVE = 1,
+    RS_AUX_XDP_MODE_GENERIC = 2,
+};
+
+struct rs_profile_aux_hook {
+    char iface[IFNAMSIZ];
+    char object[256];
+    char program[128];
+    int mode;              /* enum rs_aux_xdp_mode (default: auto) */
+    int disable_offloads;  /* 0 = false (default), 1 = true */
+};
 
 struct rs_module_config_param {
     char key[32];
@@ -106,6 +122,9 @@ struct rs_profile_settings {
     
     /* Debug */
     int debug;
+
+    /* Map pinning namespace for non-rs_* module maps (empty = flat /sys/fs/bpf) */
+    char map_pin_namespace[64];
 };
 
 struct rs_profile_module_entry {
@@ -163,6 +182,10 @@ struct rs_profile {
     /* VLAN configurations */
     struct rs_profile_vlan *vlans;
     int vlan_count;
+
+    /* Auxiliary non-pipeline XDP hooks */
+    struct rs_profile_aux_hook aux_hooks[RS_MAX_AUX_HOOKS];
+    int aux_hook_count;
 };
 
 /* Initialize profile with defaults */
@@ -177,5 +200,7 @@ int profile_load_with_inheritance(const char *filename, struct rs_profile *profi
 
 /* Print profile information */
 void profile_print(const struct rs_profile *profile);
+
+int profile_validate_pin_namespace(const char *ns);
 
 #endif /* __PROFILE_PARSER_H__ */

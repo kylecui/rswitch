@@ -455,6 +455,98 @@ Key differences from ingress modules:
 
 ---
 
+## Ingress vs Egress Dispatch and Slot Semantics
+
+Both pipelines move packets through `rs_progs`, but they are dispatched differently. This matters when you choose a tail-call macro, read slot numbers from logs or `bpftool` output, or reason about reload behavior.
+
+### Consecutive Slots for Ingress
+
+The loader (`build_prog_array()` in `user/loader/rswitch_loader.c`) sorts modules by `stage` and then inserts ingress program FDs into `rs_progs` at consecutive slots starting at 0:
+
+```
+rs_progs[0] = first ingress stage  (for example vlan, stage 20)
+rs_progs[1] = next ingress stage   (for example acl, stage 30)
+rs_progs[2] = ...
+```
+
+A module advances with `RS_TAIL_CALL_NEXT(xdp_ctx, ctx)`. The macro (`sdk/include/rswitch_helpers.h`) bumps `ctx->call_depth` and `ctx->next_prog_id`, then calls `bpf_tail_call(xdp_ctx, &rs_progs, ctx->next_prog_id)`. Because ingress slots are consecutive, "next" is just "current slot + 1".
+
+**The stage number is only an ordering key.** The actual map index is the consecutive slot, not the stage. A module declared at stage 50 does not live in `rs_progs[50]`; it sits wherever it landed after the sort. `RS_TAIL_CALL_NEXT` never consults `rs_prog_chain`, it does a plain `next_prog_id + 1` walk. (The loader does write ingress entries into `rs_prog_chain` as well, but the ingress macro does not read them.)
+
+### Descending Slots and a Linked Chain for Egress
+
+Egress uses a different scheme. The loader assigns egress slots counting down from 255 (255, 254, 253, ...) so ingress and egress programs never collide in the array. It then builds a linked list in `rs_prog_chain`:
+
+```
+rs_prog_chain[0]   = first egress slot   (entry point for the devmap hook)
+rs_prog_chain[255] = 254
+rs_prog_chain[254] = 253
+rs_prog_chain[253] = 0                   (end of chain)
+```
+
+`RS_TAIL_CALL_EGRESS(xdp_ctx, ctx)` reads `rs_prog_chain[current slot]` to find the next slot, writes that value into `ctx->next_prog_id`, then tail-calls `rs_progs[next_slot]`. A value of 0 ends the walk. The devmap egress hook (`bpf/core/egress.bpf.c`) uses key `0` to find the first egress slot, sets `next_prog_id` to it, and tail-calls the first module.
+
+Why doesn't `NEXT` work for egress? Egress slots count down, so `next_prog_id + 1` would move the wrong way. Also, a single packet may be cloned to several ports and processed in parallel (`BPF_F_BROADCAST`), so a shared mutable cursor would race across cores. The chain is a read-only map lookup, so each core follows the same links independently using its own per-CPU `rs_ctx`.
+
+> **Note:** When the egress core object supplies its own `rs_progs` (the `XDP_DEVMAP` compatible instance captured by the loader), egress FDs are inserted into that instance instead of the ingress array. The slot numbering and chain semantics are identical; only the backing map differs. See `bpf/core/egress.bpf.c` and `user/loader/rswitch_loader.c`.
+
+### Which Macro to Use
+
+| Module type | Macro | Slot behavior |
+|-------------|-------|---------------|
+| Ingress (`RS_HOOK_XDP_INGRESS`) | `RS_TAIL_CALL_NEXT` | Consecutive ascending slots, `next_prog_id + 1` |
+| Egress (`RS_HOOK_XDP_EGRESS`) | `RS_TAIL_CALL_EGRESS` | Descending slots, `rs_prog_chain` linked walk |
+
+Do not mix them. An ingress module that calls `RS_TAIL_CALL_EGRESS` will follow a chain that was never built for its slot, and the reverse is also true. Pick the macro that matches the `hook` passed to `RS_DECLARE_MODULE`.
+
+### Fail-Closed Variants (`_OR_DROP`)
+
+The plain macros fall through to whatever the module returns after the call (commonly `XDP_PASS`). If a slot is missing or unpopulated, or the 32-level tail-call depth limit is reached, the packet can silently reach the host stack. For security and inline appliances that is usually the wrong default.
+
+The SDK provides fail-closed wrappers:
+
+- `RS_TAIL_CALL_NEXT_OR_DROP(xdp_ctx, ctx)`
+- `RS_TAIL_CALL_EGRESS_OR_DROP(xdp_ctx, ctx)`
+
+Each calls the base macro, records `RS_DROP_TAILCALL_FAIL` (drop reason 97) via `rs_record_drop()`, and returns `XDP_DROP`. Use these when a broken pipeline should drop traffic rather than bypass it.
+
+```c
+SEC("xdp")
+int my_strict_module(struct xdp_md *xdp_ctx)
+{
+    struct rs_ctx *ctx = RS_GET_CTX();
+    if (!ctx)
+        return XDP_DROP;
+
+    // ... processing ...
+
+    RS_TAIL_CALL_NEXT_OR_DROP(xdp_ctx, ctx);  // returns XDP_DROP if the tail-call fails
+}
+```
+
+### Slot Lifecycle and Reuse
+
+Slots are assigned once at load time, in registration order after the `stage` sort. There is currently **no public deregister or slot-reuse API**. The loader gives ingress modules consecutive ascending slots and egress modules descending slots, and a full restart re-derives them from scratch. Hot-reload does not allocate or free slots; it replaces the program FD in place at the same slot atomically (see [Hot_Reload.md](./Hot_Reload.md)). Repeated enable/disable is done by swapping FDs, not by reclaiming slot numbers.
+
+Practical consequences:
+
+- Do not assume a slot number stays stable across full loader restarts. Adding or removing a module shifts the consecutive ingress slots.
+- Do not hard-code slot numbers in tooling. Read them from the map or from the loader's pipeline output.
+- For cross-process slot discovery, prefer the runtime pipeline manifest at `/run/rswitch/pipeline_manifest.json` (being added in issue #29) instead of guessing. Until that lands, inspect `rs_progs` and `rs_prog_chain` directly.
+
+### Where the Maps Live
+
+`rs_progs` and `rs_prog_chain` are core framework maps, pinned by name under `/sys/fs/bpf/`:
+
+| Map | Type | Purpose |
+|-----|------|---------|
+| `rs_progs` | `BPF_MAP_TYPE_PROG_ARRAY` | Tail-call target for both pipelines |
+| `rs_prog_chain` | `BPF_MAP_TYPE_ARRAY` | Egress next-slot links and the devmap entry at key 0 |
+
+`rs_progs` is a `PROG_ARRAY` (program tail-call array); `rs_prog_chain` is a plain `ARRAY` of `u32` slot indices. See [MAP_PINNING.md](./MAP_PINNING.md) for pin path conventions and the exact `/sys/fs/bpf/rs_*` locations.
+
+---
+
 ## VOQd Integration
 
 For modules that interact with the VOQd QoS scheduler:
@@ -584,4 +676,5 @@ All module source files are in `bpf/modules/`.
 - [API_Reference.md](./API_Reference.md) — Complete API reference
 - [CO-RE_Guide.md](./CO-RE_Guide.md) — Cross-kernel portability guide
 - [Configuration](../deployment/Configuration.md) — YAML profile format
+- [Aux_XDP_Hooks.md](./Aux_XDP_Hooks.md) - Declarative attachment of standalone, non-pipeline XDP programs
 - **Paperwork deep-dives**: `docs/paperwork/` directory
