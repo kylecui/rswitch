@@ -6,6 +6,23 @@
 
 ---
 
+## Recently Completed
+
+The following platform capabilities are implemented in the current tree. Historical item text is kept below; status annotations record what shipped.
+
+| Capability | Status | Notes |
+|------------|--------|-------|
+| Robust hot-reload | ✅ Done | Atomic `prog_array` replacement with pre-swap ABI/stage checks and post-swap pipeline verification (see 2.1) |
+| Map pin namespace | ✅ Done | `settings.map_pin_namespace` and `--pin-namespace` pin non-`rs_*` module maps under `/sys/fs/bpf/<ns>/` |
+| Pipeline manifest and slot discovery | ✅ Done | Loader writes `/run/rswitch/pipeline_manifest.json` at startup and removes it on clean shutdown |
+| Per-interface effective XDP mode logging | ✅ Done | Loader logs the effective native/generic mode selected for each interface |
+| ABI reserved partition and policy | ✅ Done | ABI v2.1 splits `rs_ctx.reserved` into USER bytes 0-47 / CORE bytes 48-63; adds `RS_DROP_UNHANDLED`; policy in [ABI_POLICY.md](../development/ABI_POLICY.md) |
+| Fail-closed tail calls | ✅ Done | `RS_TAIL_CALL_NEXT_OR_DROP` / `RS_TAIL_CALL_EGRESS_OR_DROP` drop instead of continuing when no next slot exists |
+| Auxiliary XDP hooks | ✅ Done | Declarative `aux_xdp_hooks:` attaches standalone, non-pipeline XDP programs. See [Aux_XDP_Hooks.md](../development/Aux_XDP_Hooks.md) |
+| User module stage ranges | ✅ Done | User modules may use ingress 200-299 and egress 400-499 (ABI v2.0+) |
+
+---
+
 ## 1. Profile System Enhancements
 
 ### 1.1 🔴 Advanced YAML Stage Overrides
@@ -121,7 +138,9 @@ voqd_config:
 
 **Goal**: Production-grade hot-reload with atomic module replacement and rollback on failure.
 
-**Current State**: `scripts/hot-reload.sh` provides basic reload. No atomicity guarantees, no rollback.
+**Status**: ✅ Done. `user/reload/hot_reload.c` loads and verifies the new module, checks stage match, performs a single atomic `prog_array` update, then re-verifies pipeline integrity. See [Hot Reload](../development/Hot_Reload.md).
+
+**Historical State**: `scripts/hot-reload.sh` provided basic reload without atomicity guarantees or rollback.
 
 **Requirements**:
 - Atomic swap of BPF program in tail-call map (single map update)
@@ -248,5 +267,5 @@ voqd_config:
 
 ---
 
-*Last updated: 2026-03-10*
+*Last updated: 2026-12-14*
 *Related: [Architecture](../development/Architecture.md) · [Configuration](../deployment/Configuration.md) · [API Backlog](api-backlog.md)*

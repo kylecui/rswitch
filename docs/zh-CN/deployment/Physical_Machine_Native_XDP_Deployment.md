@@ -347,7 +347,56 @@ SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o Connect
 - `StrictHostKeyChecking=no` / `UserKnownHostsFile=/dev/null`：mgmt0 每次 DHCP 分配的 IP 可能不同，host key 也不同
 - `ConnectTimeout=5`：避免长时间阻塞在不可达的 IP 上
 
-## 13. 常见故障与处理
+## 13. 网卡驱动兼容性与回退矩阵
+
+rSwitch 的 XDP attach 采用 **native-first** 策略：优先使用 native 模式，只有在内核返回 `EOPNOTSUPP` 时才回退到 generic/SKB。这带来一个常见误区：接口“成功 attach”不等于“跑在 native 模式”，也不等于该驱动在 native 模式下的收发行为都正确。部署时请结合下表逐口确认。
+
+| 驱动 / 设备 | Native XDP | 备注 |
+|-------------|-----------|------|
+| `igc` / Intel I226-V | 支持，但有已知现场问题 | native 模式下 ingress/reply（`XDP_TX` / redirect）可能出现“黑洞”，见 13.2；状态为未确认修复 |
+| `vmxnet3` | 支持 | 未复现 I226-V 的“黑洞”问题 |
+| `e1000e` | 支持 | 未复现 I226-V 的“黑洞”问题 |
+| `virtio_net` | 支持 | 未复现 I226-V 的“黑洞”问题 |
+| `veth` | 支持（6.8+ NAPI 语义完整） | peer 端必须挂最小 `XDP_PASS`，否则 devmap redirect 被静默释放，见 13.2 |
+
+### 13.1 逐口确认实际生效的 XDP 模式
+
+attach 成功不代表模式正确。每个接口都要确认**实际生效**的 XDP 模式，而不是只看 attach 返回值：
+
+```bash
+# 查看接口上实际挂载的 XDP 程序与模式（native / generic / offload）
+sudo bpftool net show dev enp2s0
+
+# 查看 link 详情中的 xdp / xdpgeneric / xdpoffload 标记
+sudo ip -d link show enp2s0
+```
+
+issue #24 增加了逐口模式日志，启动后应直接核对这些日志；没有日志时用上面的 `bpftool` / `ip link` 复核。如果目标接口本应是 native，实际却回退到了 generic/SKB，就要先查驱动是否支持 native XDP，而不是继续在转发逻辑上绕圈。
+
+### 13.2 现场坑点
+
+以下问题均来自现场与已验证的排错记录，部署和调优时按需排查。
+
+**Intel igc / I226-V 的 ingress/reply 黑洞。** 现场报告（`jz_sniff_rn#112`）显示，I226-V 在 native 模式下，ingress/reply 路径（`XDP_TX` / redirect）会出现“黑洞”，但同样的逻辑在 `vmxnet3`、`e1000e`、`virtio_net` 上不复现。当前状态为**未确认修复**。缓解手段是强制该口走 generic/SKB 模式，或做驱动侧调优；定位时同时抓取 `xdp:xdp_devmap_xmit` tracepoint、`tx_dropped` 与 per-program counters。不要假设某个具体修复已经解决了它，除非有对应验证。
+
+**混合模式会破坏跨口投递。** 如果一个 native ingress 口 redirect 到一个 generic/SKB 口（或反过来），跨口 devmap 投递会失效，`pkt_type` 与 `CHECKSUM_PARTIAL` 语义也会随之变化。原则是：ingress 与 redirect 目标的 egress 必须保持**相同的有效模式**。
+
+**veth peer 必须挂最小 `XDP_PASS`。** 在 kernel 6.8+（以及 5.15+ 的 NAPI 语义）下，veth 的 `ndo_xdp_xmit` / `bpf_redirect` 进入 veth 时，要求 peer 端已经初始化 XDP/NAPI 状态。给 peer veth 挂一个最小 `XDP_PASS` 程序，否则 devmap redirect 会被静默释放，唯一的证据是 `xdp:xdp_devmap_xmit` tracepoint 和 `tx_dropped`。现有的 `mgmt0` 路径就是这么做的。
+
+**NAT/redirect veth 两端要关闭 TX checksum offload。** 增量改写头部后需要最终 L4 checksum，所以两端都要关闭 TX checksum offload：
+
+```bash
+sudo ethtool -K mgmt0 tx off sg off tso off
+sudo ethtool -K mgmt-br tx off sg off tso off
+```
+
+开着 offload 时会得到 `CHECKSUM_PARTIAL` 和错误的 checksum，典型症状例如 `TcpInCsumErrors` 上升。
+
+### 13.3 计数器不一致时的预期可观测量
+
+当硬件计数器和 BPF 计数器对不上时（例如驱动在进入 XDP 之前就丢了帧），运维很容易把驱动丢包误判成 pipeline 问题。此时应给出明确的观测量：per-program counters、`tx_dropped` 和 health scoring。文档化这些预期之后，现场就能区分“驱动层丢包”与“pipeline 丢包”，而不是笼统地归因到转发面。
+
+## 14. 常见故障与处理
 
 ### 故障 A：启动后原 IP 消失，SSH 断开
 
@@ -379,7 +428,7 @@ sudo systemctl is-enabled rswitch-mgmtd rswitch-mgmt-sshd rswitch-killswitch-wat
 sudo systemctl cat rswitch.service
 ```
 
-## 14. 人工兜底命令
+## 15. 人工兜底命令
 
 ### 14.1 手工申请 DHCP
 
@@ -403,7 +452,7 @@ sudo ip netns exec rswitch-mgmt ip addr add 10.174.1.200/24 dev mgmt0
 sudo ip netns exec rswitch-mgmt ip route add default via 10.174.1.254
 ```
 
-## 15. 建议的现场发布流程
+## 16. 建议的现场发布流程
 
 1. 确认依赖齐全，尤其是 `libsystemd-dev`、`dhcpcd`、`ethtool`
 2. 确认 profile 与目标口名一致
@@ -416,7 +465,7 @@ sudo ip netns exec rswitch-mgmt ip route add default via 10.174.1.254
 9. 验证 killswitch
 10. 最后再移除人工临时配置
 
-## 16. 本次物理机验证结论
+## 17. 本次物理机验证结论
 
 这次在 `10.174.1.191` 上已经验证：
 

@@ -6,13 +6,27 @@
 
 ---
 
+## Recently Completed
+
+The following API and SDK capabilities are implemented in the current tree. Historical item text is kept below; status annotations record what shipped.
+
+| Capability | Status | Notes |
+|------------|--------|-------|
+| ABI reserved partition and policy | ✅ Done | ABI v2.1 splits `rs_ctx.reserved` into USER bytes 0-47 / CORE bytes 48-63 and adds `RS_DROP_UNHANDLED` (see 1.1) |
+| SDK observability opt-out | ✅ Done | `RS_NO_OBS_MAPS` omits observation maps; `RS_DEFINE_PIPELINE_MAPS` opts into pipeline map definitions (see 2.1) |
+| Fail-closed tail calls | ✅ Done | `RS_TAIL_CALL_NEXT_OR_DROP` / `RS_TAIL_CALL_EGRESS_OR_DROP` drop when no next slot exists |
+
+---
+
 ## 1. API Stability & Versioning
 
 ### 1.1 🔴 ABI Versioning System
 
 **Goal**: Guarantee binary compatibility between modules and the core platform across releases, so third-party modules don't break on platform upgrades.
 
-**Current State**: `module_abi.h` defines `RS_ABI_VERSION 1`. The loader checks ABI version at load time but there is no formal compatibility policy, no deprecation mechanism, and no semantic versioning contract.
+**Status**: ✅ Done. ABI is now v2.1 with `MAJOR.MINOR` encoding; the loader, registry, and hot-reload daemon enforce compatibility, `RS_DEPRECATED()` exists, `rswitchctl show-abi` reports support, and the policy plus version history live in [ABI_POLICY.md](../development/ABI_POLICY.md).
+
+**Historical State**: `module_abi.h` defined `RS_ABI_VERSION 1`, with load-time version checks but no compatibility policy, deprecation mechanism, or semantic versioning contract.
 
 **Requirements**:
 - Semantic ABI version: `MAJOR.MINOR` (major = breaking, minor = additive)
@@ -54,7 +68,9 @@
 
 **Goal**: Provide everything a developer needs to create, build, test, and package an rSwitch module without cloning the full repository.
 
-**Current State**: Module development requires the full rswitch source tree. No standalone SDK exists.
+**Status**: ✅ Done. The `sdk/` tree provides headers (`rswitch_abi.h`, `rswitch_helpers.h`, `rswitch_maps.h`, `rswitch_module.h`), templates, `Makefile.module`, test harness headers, and docs; `make install-sdk` installs headers, templates, and pkg-config. The SDK supports `RS_NO_OBS_MAPS` (opt out of observation maps) and `RS_DEFINE_PIPELINE_MAPS` (opt in to pipeline map definitions).
+
+**Historical State**: Module development required the full rswitch source tree. No standalone SDK existed.
 
 **SDK Contents**:
 ```
@@ -245,5 +261,5 @@ Created:
 
 ---
 
-*Last updated: 2026-03-10*
+*Last updated: 2026-12-14*
 *Related: [Module Developer Guide](../development/Module_Developer_Guide.md) · [API Reference](../development/API_Reference.md) · [Platform Backlog](platform-backlog.md)*

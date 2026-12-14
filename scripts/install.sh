@@ -646,7 +646,21 @@ EOF
     # dhcpcd: add denyinterfaces so it ignores switch ports
     if [ -f /etc/dhcpcd.conf ] || command -v dhcpcd >/dev/null 2>&1; then
         local dhcpcd_changed=0
-        for sp in "${SW_PORTS[@]}" veth_voq_in veth_voq_out mgmt-br mgmt-ext; do
+        local -a DENY_IFACES=("${SW_PORTS[@]}" veth_voq_in veth_voq_out mgmt-br mgmt-ext)
+        # Deny the physical mgmt NIC only when another DHCP manager owns it, to
+        # avoid the duplicate-lease bug (issue #13) without breaking dhcpcd-only
+        # hosts. Skip if it is (mis)configured as a switch port.
+        local mgmt_iface="${DETECTED_MGMT_NIC:-}"
+        if [ -n "$mgmt_iface" ]; then
+            local is_sw=0
+            for sp in "${SW_PORTS[@]}"; do
+                [ "$sp" = "$mgmt_iface" ] && is_sw=1
+            done
+            if [ "$is_sw" = "0" ] && { systemctl is-active systemd-networkd >/dev/null 2>&1 || systemctl is-active NetworkManager >/dev/null 2>&1; }; then
+                DENY_IFACES+=("$mgmt_iface")
+            fi
+        fi
+        for sp in "${DENY_IFACES[@]}"; do
             if ! grep -qF "denyinterfaces ${sp}" /etc/dhcpcd.conf 2>/dev/null; then
                 echo "denyinterfaces ${sp}" >> /etc/dhcpcd.conf
                 dhcpcd_changed=1
