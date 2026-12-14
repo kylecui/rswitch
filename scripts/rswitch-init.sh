@@ -41,7 +41,7 @@ setup_directories() {
     mkdir -p "$LOG_DIR"
     mkdir -p "$RUN_DIR"
     mkdir -p /sys/fs/bpf
-    mount -t bpf bpf /sys/fs/bpf 2>/dev/null || true
+    mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf 2>/dev/null || true
 }
 
 setup_nic() {
@@ -78,23 +78,208 @@ setup_nic() {
     log "  NIC $iface configured (UP, promisc, offloads disabled)"
 }
 
+VETH_SKIP_REASON=""
+
+resolve_profile_path() {
+    if [ -n "$RSWITCH_PROFILE" ] && [ -f "$RSWITCH_PROFILE" ]; then
+        printf '%s\n' "$RSWITCH_PROFILE"
+    else
+        printf '%s\n' "${RSWITCH_HOME}/etc/profiles/${RSWITCH_PROFILE}"
+    fi
+}
+
+parse_profile_veth_fields() {
+    local file="$1"
+    awk '
+function trim(s) { gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", s); return s }
+function unquote(s) {
+    if ((substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"") ||
+        (substr(s, 1, 1) == "\x27" && substr(s, length(s), 1) == "\x27")) {
+        s = substr(s, 2, length(s) - 2)
+    }
+    return s
+}
+function strip_comment(s,    i, c, in_s, in_d) {
+    in_s = 0; in_d = 0
+    for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == "\x27" && !in_d) in_s = !in_s
+        else if (c == "\"" && !in_s) in_d = !in_d
+        else if (c == "#" && !in_s && !in_d) return substr(s, 1, i - 1)
+    }
+    return s
+}
+function is_true(v) { return (v == "true" || v == "yes" || v == "1") ? 1 : 0 }
+BEGIN {
+    section = ""; sec_indent = -1
+    extends = ""; voqd_enabled = ""; voqd_use_veth = ""
+    in_count = 0; in_afxdp = 0; eg_count = 0; eg_afxdp = 0
+}
+{
+    raw = $0; sub(/\r$/, "", raw)
+    t = trim(strip_comment(raw))
+    if (t == "") next
+    match(raw, /^[ \t]*/); indent = RLENGTH
+    if (indent == 0 && index(t, ":") > 0) {
+        colon = index(t, ":")
+        key = trim(substr(t, 1, colon - 1))
+        val = unquote(trim(substr(t, colon + 1)))
+        section = key; sec_indent = -1
+        if (key == "extends" && val != "") extends = val
+        next
+    }
+    if (section == "voqd_config") {
+        if (sec_indent < 0) sec_indent = indent
+        if (indent > sec_indent) next
+        colon = index(t, ":")
+        if (colon > 0) {
+            key = trim(substr(t, 1, colon - 1))
+            val = unquote(trim(substr(t, colon + 1)))
+            if (key == "enabled" || key == "enable") voqd_enabled = is_true(val)
+            else if (key == "use_veth_egress") voqd_use_veth = is_true(val)
+        }
+    } else if (section == "ingress" || section == "egress") {
+        if (substr(t, 1, 1) == "-") {
+            item = trim(substr(t, 2))
+            if (item == "") next
+            colon = index(item, ":")
+            mod = ""
+            if (colon > 0) {
+                k = trim(substr(item, 1, colon - 1))
+                v = unquote(trim(substr(item, colon + 1)))
+                if (k == "name") mod = v
+            } else {
+                mod = unquote(item)
+            }
+            if (mod != "") {
+                if (section == "ingress") {
+                    in_count++
+                    if (mod == "afxdp_redirect") in_afxdp = 1
+                } else {
+                    eg_count++
+                    if (mod == "afxdp_redirect") eg_afxdp = 1
+                }
+            }
+        }
+    }
+}
+END {
+    printf "%s|%s|%s|%d|%d|%d|%d\n", extends, voqd_enabled, voqd_use_veth, in_count, in_afxdp, eg_count, eg_afxdp
+}
+' "$file"
+}
+
+should_setup_veth() {
+    local profile_path="$1"
+    local override="${RSWITCH_VETH_EGRESS:-${VOQ_VETH_ENABLED:-}}"
+
+    case "$override" in
+        1|true|TRUE|yes|YES)
+            return 0
+            ;;
+        0|false|FALSE|no|NO)
+            VETH_SKIP_REASON="disabled via RSWITCH_VETH_EGRESS/VOQ_VETH_ENABLED"
+            return 1
+            ;;
+    esac
+
+    local -a chain=()
+    local cur="$profile_path"
+    local depth=0
+    local ext=""
+
+    while [ -n "$cur" ] && [ "$depth" -lt 8 ]; do
+        if [ ! -f "$cur" ]; then
+            VETH_SKIP_REASON="profile not found: $cur"
+            return 1
+        fi
+        chain=("$cur" "${chain[@]}")
+        IFS='|' read -r ext _ _ _ _ _ _ <<< "$(parse_profile_veth_fields "$cur")"
+        if [ -z "$ext" ]; then
+            break
+        fi
+        if [[ "$ext" = /* ]]; then
+            cur="$ext"
+        else
+            cur="$(dirname "$cur")/$ext"
+        fi
+        depth=$((depth + 1))
+    done
+
+    local voqd_enabled=0
+    local voqd_use_veth=1
+    local has_afxdp_in=0
+    local has_afxdp_eg=0
+    local f f_ve f_uv f_ic f_ia f_ec f_ea
+
+    for f in "${chain[@]}"; do
+        IFS='|' read -r _ f_ve f_uv f_ic f_ia f_ec f_ea <<< "$(parse_profile_veth_fields "$f")"
+        if [ -n "$f_ve" ]; then
+            voqd_enabled="$f_ve"
+        fi
+        if [ -n "$f_uv" ]; then
+            voqd_use_veth="$f_uv"
+        fi
+        if [ "${f_ic:-0}" -gt 0 ]; then
+            has_afxdp_in="${f_ia:-0}"
+        fi
+        if [ "${f_ec:-0}" -gt 0 ]; then
+            has_afxdp_eg="${f_ea:-0}"
+        fi
+    done
+
+    if [ "$voqd_enabled" -ne 1 ]; then
+        VETH_SKIP_REASON="VOQ/veth-egress disabled (voqd_config.enabled is false)"
+        return 1
+    fi
+    if [ "$voqd_use_veth" -ne 1 ]; then
+        VETH_SKIP_REASON="voqd_config.use_veth_egress is false"
+        return 1
+    fi
+    if [ "$has_afxdp_in" -ne 1 ] && [ "$has_afxdp_eg" -ne 1 ]; then
+        VETH_SKIP_REASON="afxdp_redirect module not in pipeline"
+        return 1
+    fi
+    return 0
+}
+
 setup_veth() {
+    local profile_path
+    profile_path="$(resolve_profile_path)"
+
+    if ! should_setup_veth "$profile_path"; then
+        log "Skipping veth_voq_in/veth_voq_out (${VETH_SKIP_REASON})"
+        log "Virtual interfaces summary: veth_voq_in/veth_voq_out=skipped (${VETH_SKIP_REASON})"
+        return 0
+    fi
+
     log "Setting up veth pair for VOQd..."
-    
+
     if [ -f "${RSWITCH_HOME}/scripts/setup_veth_egress.sh" ]; then
-        VETH_IN="veth_voq_in" VETH_OUT="veth_voq_out" "${RSWITCH_HOME}/scripts/setup_veth_egress.sh" create >> "$LOG_FILE" 2>&1 || warn "Veth setup failed"
+        local -a veth_args=(create)
+        if [ -f "$profile_path" ]; then
+            veth_args+=(--profile "$profile_path")
+        else
+            veth_args+=(--force)
+        fi
+        VETH_IN="veth_voq_in" VETH_OUT="veth_voq_out" "${RSWITCH_HOME}/scripts/setup_veth_egress.sh" "${veth_args[@]}" >> "$LOG_FILE" 2>&1 || warn "Veth setup failed"
     else
         ip link add veth_voq_in type veth peer name veth_voq_out 2>/dev/null || true
         ip link set veth_voq_in up 2>/dev/null || true
         ip link set veth_voq_out up 2>/dev/null || true
     fi
-    
+
     log "  Veth pair ready"
+    log "Virtual interfaces summary: veth_voq_in/veth_voq_out=created (VOQ/veth-egress enabled)"
 }
 
 cleanup_veth() {
+    if ! ip link show veth_voq_in &>/dev/null; then
+        return 0
+    fi
+
     log "Cleaning up veth pair..."
-    
+
     if [ -f "${RSWITCH_HOME}/scripts/setup_veth_egress.sh" ]; then
         VETH_IN="veth_voq_in" VETH_OUT="veth_voq_out" "${RSWITCH_HOME}/scripts/setup_veth_egress.sh" destroy >> "$LOG_FILE" 2>&1 || true
     else
@@ -120,7 +305,7 @@ do_prepare() {
     for iface in "${IFACES[@]}"; do
         setup_nic "$iface" "$cpu_id"
         cpu_id=$((cpu_id + 1))
-        if [ $cpu_id -ge $(nproc) ]; then
+        if [ "$cpu_id" -ge "$(nproc)" ]; then
             cpu_id=1
         fi
     done
@@ -143,7 +328,8 @@ do_start() {
         return 0
     fi
     
-    local profile_path="${RSWITCH_HOME}/etc/profiles/${RSWITCH_PROFILE}"
+    local profile_path
+    profile_path="$(resolve_profile_path)"
     if [ ! -f "$profile_path" ]; then
         error "Profile not found: $profile_path"
         exit 1
@@ -234,7 +420,7 @@ do_status() {
     
     echo ""
     echo "=== BPF Maps ==="
-    ls -la /sys/fs/bpf/ 2>/dev/null | head -20 || echo "  (none)"
+    find /sys/fs/bpf/ -maxdepth 1 -ls 2>/dev/null | head -20 || echo "  (none)"
     
     echo ""
     echo "=== Interfaces ==="

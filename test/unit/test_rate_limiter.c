@@ -65,7 +65,7 @@ struct rl_config {
 };
 
 enum {
-    RS_DROP_RATE_LIMIT_VALUE = 6,
+    RS_DROP_RATE_LIMIT_VALUE = 65, /* must equal RS_DROP_RATE_LIMIT in sdk/include/rswitch_abi.h */
 };
 
 static const char *g_obj_path;

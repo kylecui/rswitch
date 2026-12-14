@@ -11,7 +11,7 @@ set -e  # Exit on error
 
 # Configuration
 RSWITCH_DIR="/home/jzzn/dev/rswitch"
-PROFILE="etc/profiles/l3-qos-voqd-test.yaml"
+PROFILE="etc/profiles/all.yaml"
 INTERFACES="enp3s0,enp4s0,enp5s0"
 LOG_DIR="/var/log/rswitch"
 LOG_FILE="${LOG_DIR}/rswitch_loader.log"

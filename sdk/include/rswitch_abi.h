@@ -54,14 +54,63 @@
 /* ── ABI version ───────────────────────────────────────────────── */
 
 #define RS_ABI_VERSION_MAJOR 2
-#define RS_ABI_VERSION_MINOR 0
+#define RS_ABI_VERSION_MINOR 1
 #define RS_ABI_VERSION ((RS_ABI_VERSION_MAJOR << 16) | RS_ABI_VERSION_MINOR)
 
 #define RS_ABI_VERSION_1 ((1u << 16) | 0)  /* Historical: ABI v1.0 */
-#define RS_ABI_VERSION_2 RS_ABI_VERSION     /* Current: ABI v2.0 */
+#define RS_ABI_VERSION_2 RS_ABI_VERSION     /* Current: ABI v2.1 */
 
 #define RS_ABI_MAJOR(v) ((v) >> 16)
 #define RS_ABI_MINOR(v) ((v) & 0xFFFF)
+
+/* ── Platform capability bits ──────────────────────────────────── */
+/*
+ * Advertised at runtime through the pinned read-only map /sys/fs/bpf/rs_meta
+ * (see struct rs_abi_meta below). A bit is set only when the running platform
+ * actually implements the feature, so an external tool or module loader can
+ * probe capabilities instead of hard-coding an ABI minor number.
+ *
+ * Bits are append-only within a MAJOR version: an assigned bit never changes
+ * meaning. Adding a new bit is a MINOR bump.
+ */
+#define RS_CAP_USER_STAGE_RANGE     (1u << 0)  /* User ingress 200-299 / egress 400-499 stage ranges */
+#define RS_CAP_PIPELINE_MANIFEST    (1u << 1)  /* /run/rswitch/pipeline_manifest.json published by loader */
+#define RS_CAP_MAP_PIN_NAMESPACE    (1u << 2)  /* --pin-namespace / settings.map_pin_namespace */
+#define RS_CAP_AUX_XDP_HOOKS        (1u << 3)  /* Profile aux_xdp_hooks (tc/extra XDP attachments) */
+#define RS_CAP_OBS_OPT_OUT          (1u << 4)  /* RS_NO_OBS_MAPS build-time observability opt-out */
+#define RS_CAP_FAILCLOSED_TAILCALL  (1u << 5)  /* RS_TAIL_CALL_NEXT_OR_DROP / RS_TAIL_CALL_EGRESS_OR_DROP */
+
+/* OR of every capability this platform implements. Exposed via rs_meta. */
+#define RS_CAPS_IMPLEMENTED ( \
+    RS_CAP_USER_STAGE_RANGE | \
+    RS_CAP_PIPELINE_MANIFEST | \
+    RS_CAP_MAP_PIN_NAMESPACE | \
+    RS_CAP_AUX_XDP_HOOKS | \
+    RS_CAP_OBS_OPT_OUT | \
+    RS_CAP_FAILCLOSED_TAILCALL)
+
+#define RS_ABI_VERSION_STRING_MAX 32
+
+/*
+ * Runtime ABI discovery record — value type of the pinned ARRAY map
+ * `rs_meta` (key 0, max_entries 1), defined ONLY in the dispatcher core
+ * object and pinned to /sys/fs/bpf/rs_meta.
+ *
+ * Layout is frozen for ABI MAJOR 2. `abi_major`/`abi_minor` mirror
+ * RS_ABI_VERSION_MAJOR/MINOR of the running loader; `version` is a
+ * NUL-terminated human-readable string (e.g. "rswitch 2.1").
+ * `reserved` MUST be written as 0 by this loader and MUST be ignored by
+ * readers; it may be assigned by a future MINOR version.
+ */
+struct rs_abi_meta {
+    __u32 abi_major;        /* RS_ABI_VERSION_MAJOR */
+    __u32 abi_minor;        /* RS_ABI_VERSION_MINOR */
+    __u32 capabilities;     /* OR of RS_CAP_* bits */
+    __u32 reserved;         /* write 0, ignore on read */
+    char  version[RS_ABI_VERSION_STRING_MAX];
+};
+
+_Static_assert(sizeof(struct rs_abi_meta) == 48, "rs_abi_meta ABI: layout is frozen at 48 bytes");
 
 /* ── Hook points ───────────────────────────────────────────────── */
 
@@ -253,6 +302,11 @@ struct rs_ctx {
 };
 #endif /* !__RSWITCH_UAPI_H */
 
+_Static_assert(sizeof(struct rs_ctx) == __builtin_offsetof(struct rs_ctx, reserved) + 64,
+               "rs_ctx ABI: reserved must be last, 64 bytes");
+_Static_assert(__builtin_offsetof(struct rs_ctx, reserved[12]) + 16 == sizeof(struct rs_ctx),
+               "core obs must occupy reserved[12..15]");
+
 /* ── Error codes ───────────────────────────────────────────────── */
 
 #define RS_ERROR_NONE           0
@@ -348,6 +402,7 @@ enum rs_drop_reason {
     RS_DROP_CTX_ERROR           = 98,
     RS_DROP_INTERNAL            = 99,
     RS_DROP_PROG_NOT_FOUND      = 100,
+    RS_DROP_UNHANDLED           = 101, /* Unhandled packet / no matching handler */
 
     /* User-defined (128-255) */
     RS_DROP_USER_BASE           = 128,
@@ -360,10 +415,23 @@ enum rs_drop_reason {
 
 /* -- rs_ctx reserved slot accessors -------------------------------- */
 
-#define RS_CTX_PIPELINE_ID(rctx)      ((rctx)->reserved[0])
-#define RS_CTX_PROFILE_ID(rctx)       ((rctx)->reserved[1])
-#define RS_CTX_OBS_BURST_USED(rctx)   ((rctx)->reserved[2])
-#define RS_CTX_OBS_FLOW_HASH(rctx)    ((rctx)->reserved[3])
+/*
+ * rs_ctx.reserved[16] (64 bytes) byte-map (ABI v2.1):
+ *   reserved[0..11]  (bytes  0..47, 48 bytes): USER / downstream scratch
+ *                                              (e.g., jz_sniff_rn uses bytes 0..7)
+ *   reserved[12..15] (bytes 48..63, 16 bytes): CORE observability & pipeline metadata
+ *     reserved[12] (bytes 48..51): RS_CTX_PIPELINE_ID
+ *     reserved[13] (bytes 52..55): RS_CTX_PROFILE_ID
+ *     reserved[14] (bytes 56..59): RS_CTX_OBS_BURST_USED
+ *     reserved[15] (bytes 60..63): RS_CTX_OBS_FLOW_HASH
+ */
+#define RS_CTX_USER_SCRATCH_WORDS     12
+#define RS_CTX_RESERVED_CORE_BASE     12
+
+#define RS_CTX_PIPELINE_ID(rctx)      ((rctx)->reserved[12])
+#define RS_CTX_PROFILE_ID(rctx)       ((rctx)->reserved[13])
+#define RS_CTX_OBS_BURST_USED(rctx)   ((rctx)->reserved[14])
+#define RS_CTX_OBS_FLOW_HASH(rctx)    ((rctx)->reserved[15])
 
 /* -- Observability level enum -------------------------------------- */
 

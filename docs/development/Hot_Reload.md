@@ -164,6 +164,12 @@ struct reload_ctx {
 | `rs_progs` | Prog_array — the actual swap target. Pinned at `/sys/fs/bpf/rs_progs`. |
 | `rs_prog_chain` | Egress pipeline chaining. Updated when reloading egress modules. |
 
+### Slot Semantics
+
+Hot-reload replaces a program FD **in place at the same slot**. It never allocates, moves, or reuses slot numbers. Ingress slots are consecutive ascending from 0; egress slots descend from 255, and the chain in `rs_prog_chain` keeps pointing at the same slots before and after a swap.
+
+This means reloading changes which program runs at a slot, not where the slot is. For how slots are assigned and dispatched in the first place, see [Ingress vs Egress Dispatch and Slot Semantics](Module_Developer_Guide.md#ingress-vs-egress-dispatch-and-slot-semantics).
+
 ---
 
 *See also: [Module Developer Guide](Module_Developer_Guide.md) · [ABI Policy](ABI_POLICY.md) · [Platform Architecture](Platform_Architecture.md)*

@@ -197,11 +197,11 @@ $(EVENT_DB_OBJ): $(USER_DIR)/mgmt/event_db.c $(USER_DIR)/mgmt/event_db.h $(COMMO
 	@$(CLANG) -g -O2 $(USER_INCLUDES) -I$(USER_DIR)/mgmt -c $< -o $@
 
 # Build user-space loader
-$(LOADER): $(USER_DIR)/loader/rswitch_loader.c $(USER_DIR)/loader/profile_parser.c $(wildcard $(USER_DIR)/loader/*.h) $(USER_DIR)/lifecycle/lifecycle.h $(RS_LOG_OBJ) $(LIFECYCLE_OBJ) $(RESOURCE_LIMITS_OBJ)
+$(LOADER): $(USER_DIR)/loader/rswitch_loader.c $(USER_DIR)/loader/profile_parser.c $(USER_DIR)/loader/aux_hooks.c $(wildcard $(USER_DIR)/loader/*.h) $(USER_DIR)/lifecycle/lifecycle.h $(RS_LOG_OBJ) $(LIFECYCLE_OBJ) $(RESOURCE_LIMITS_OBJ)
 	@echo "  CC [USER] $@"
 	@$(CLANG) -g -O2 -D__TARGET_ARCH_$(ARCH) -DHAVE_SYSTEMD \
 		$(INCLUDES) $(CLANG_BPF_SYS_INCLUDES) $(USER_INCLUDES) \
-		-o $@ $(USER_DIR)/loader/rswitch_loader.c $(USER_DIR)/loader/profile_parser.c \
+		-o $@ $(USER_DIR)/loader/rswitch_loader.c $(USER_DIR)/loader/profile_parser.c $(USER_DIR)/loader/aux_hooks.c \
 		$(LIFECYCLE_OBJ) $(RESOURCE_LIMITS_OBJ) $(RS_LOG_OBJ) $(LIBBPF_LIBS) -lelf -lz -lsystemd
 
 # Build hot-reload tool
@@ -709,7 +709,6 @@ install-sdk:
 	@install -m 644 sdk/include/rswitch_maps.h     $(SDK_INCLUDEDIR)/
 	@install -m 644 sdk/include/rswitch_common.h   $(SDK_INCLUDEDIR)/
 	@install -m 644 sdk/include/rswitch_bpf.h      $(SDK_INCLUDEDIR)/
-	@install -m 644 sdk/include/rswitch_parsing.h  $(SDK_INCLUDEDIR)/ 2>/dev/null || true
 	@install -m 644 sdk/include/module_abi.h       $(SDK_INCLUDEDIR)/
 	@install -m 644 sdk/include/uapi.h             $(SDK_INCLUDEDIR)/
 	@install -m 644 sdk/include/map_defs.h         $(SDK_INCLUDEDIR)/

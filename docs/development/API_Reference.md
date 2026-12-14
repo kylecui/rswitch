@@ -405,18 +405,15 @@ voqd:
 
 ### Example Profiles
 
-18 YAML profile files are included in `etc/profiles/`. Key examples:
+The active top-level profiles live in `etc/profiles/`. Older scenario profiles have moved to `etc/profiles/archive/`.
 
 | Profile | Use Case |
 |---------|----------|
-| `dumb.yaml` | Passthrough (no processing) |
-| `l2.yaml` | Basic L2 switch |
-| `l2-vlan.yaml` | L2 switch with VLAN |
-| `l3.yaml` | L3 router |
-| `l3-acl-lab.yaml` | L3 router with ACL filtering |
-| `firewall.yaml` | ACL-based firewall |
-| `l3-qos-voqd-test.yaml` | Full QoS with VOQd scheduling |
-| `all-modules-test.yaml` | All modules loaded (testing) |
+| `dumb.yaml` | Flooding passthrough (no learning) |
+| `l2-unmanaged.yaml` | L2 learning switch without VLANs |
+| `l2-simple-managed.yaml` | L2 managed switch with VLAN and DHCP snooping |
+| `l3-full.yaml` | Full L3 routing, ACL, QoS, and mirroring |
+| `all.yaml` | All modules enabled (development and testing) |
 
 ---
 

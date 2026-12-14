@@ -405,18 +405,15 @@ voqd:
 
 ### Profile示例
 
-etc/profiles/中包含18个YAML profile文件。主要示例：
+当前顶层profile位于`etc/profiles/`。旧版场景profile已迁移到`etc/profiles/archive/`。
 
 | Profile | 使用场景 |
 |---------|----------|
-| `dumb.yaml` | 透传（不处理） |
-| `l2.yaml` | 基础L2交换机 |
-| `l2-vlan.yaml` | 带VLAN的L2交换机 |
-| `l3.yaml` | L3路由器 |
-| `l3-acl-lab.yaml` | 带ACL过滤的L3路由器 |
-| `firewall.yaml` | 基于ACL的防火墙 |
-| `l3-qos-voqd-test.yaml` | 带有VOQd调度的完整QoS |
-| `all-modules-test.yaml` | 加载所有模块（测试） |
+| `dumb.yaml` | 泛洪透传（不学习） |
+| `l2-unmanaged.yaml` | 不带VLAN的L2学习交换机 |
+| `l2-simple-managed.yaml` | 带VLAN和DHCP snooping的L2管理交换机 |
+| `l3-full.yaml` | 完整L3路由、ACL、QoS和镜像 |
+| `all.yaml` | 加载所有模块（开发与测试） |
 
 ---
 

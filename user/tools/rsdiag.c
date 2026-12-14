@@ -205,6 +205,7 @@ static const char *drop_reason_to_name(__u16 reason)
     case RS_DROP_RATE_EXCEEDED:  return "RATE_EXCEEDED";
     case RS_DROP_TAILCALL_FAIL:  return "TAILCALL_FAIL";
     case RS_DROP_INTERNAL:       return "INTERNAL";
+    case RS_DROP_UNHANDLED:      return "UNHANDLED";
     case RS_DROP_REDIRECT_FAIL:  return "REDIRECT_FAIL";
     default:
         snprintf(reason_buf, sizeof(reason_buf), "reason_%u", reason);

@@ -92,6 +92,26 @@ static int parse_bool(const char *value)
     return 0;
 }
 
+int profile_validate_pin_namespace(const char *ns)
+{
+    size_t len;
+
+    if (!ns || ns[0] == '\0')
+        return -EINVAL;
+
+    len = strlen(ns);
+    if (len >= 64)
+        return -EINVAL;
+
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)ns[i];
+        if (!isalnum(c) && c != '_' && c != '-')
+            return -EINVAL;
+    }
+
+    return 0;
+}
+
 static int count_indent(const char *line)
 {
     int indent = 0;
@@ -248,6 +268,11 @@ static void profile_merge(struct rs_profile *child, const struct rs_profile *par
         child->settings.ringbuf_enabled = parent->settings.ringbuf_enabled;
     if (child->settings.debug == defaults.settings.debug)
         child->settings.debug = parent->settings.debug;
+    if (child->settings.map_pin_namespace[0] == '\0' &&
+        parent->settings.map_pin_namespace[0] != '\0')
+        snprintf(child->settings.map_pin_namespace,
+                 sizeof(child->settings.map_pin_namespace),
+                 "%s", parent->settings.map_pin_namespace);
 
     if (child->voqd.enabled == defaults.voqd.enabled)
         child->voqd.enabled = parent->voqd.enabled;
@@ -346,6 +371,16 @@ static void profile_merge(struct rs_profile *child, const struct rs_profile *par
         } else {
             RS_LOG_ERROR("Failed to allocate inherited VLAN list");
         }
+    }
+
+    if (child->aux_hook_count == 0 && parent->aux_hook_count > 0) {
+        int count = parent->aux_hook_count;
+        if (count > RS_MAX_AUX_HOOKS)
+            count = RS_MAX_AUX_HOOKS;
+        memcpy(child->aux_hooks,
+               parent->aux_hooks,
+               (size_t)count * sizeof(struct rs_profile_aux_hook));
+        child->aux_hook_count = count;
     }
 }
 
@@ -647,6 +682,24 @@ static int parse_settings(FILE *fp, struct rs_profile_settings *settings)
                 settings->ringbuf_enabled = parse_bool(value);
             } else if (strcmp(key, "debug") == 0) {
                 settings->debug = parse_bool(value);
+            } else if (strcmp(key, "map_pin_namespace") == 0) {
+                char *val = value;
+                size_t vlen = strlen(val);
+                if (vlen >= 2 &&
+                    ((val[0] == '"' && val[vlen - 1] == '"') ||
+                     (val[0] == '\'' && val[vlen - 1] == '\''))) {
+                    val[vlen - 1] = '\0';
+                    val++;
+                }
+                if (profile_validate_pin_namespace(val) < 0) {
+                    RS_LOG_ERROR("Invalid settings.map_pin_namespace '%s' "
+                                 "(allowed: [A-Za-z0-9_-], non-empty, max 63 chars)",
+                                 val);
+                    return -EINVAL;
+                }
+                snprintf(settings->map_pin_namespace,
+                         sizeof(settings->map_pin_namespace),
+                         "%s", val);
             }
             /* Silently ignore unknown settings for forward compatibility */
         }
@@ -1194,6 +1247,155 @@ static int parse_vlans(FILE *fp, struct rs_profile *profile)
     return 0;
 }
 
+static void strip_quotes(char *val)
+{
+    size_t len = strlen(val);
+    if (len >= 2 && ((val[0] == '"' && val[len - 1] == '"') ||
+                     (val[0] == '\'' && val[len - 1] == '\''))) {
+        val[len - 1] = '\0';
+        memmove(val, val + 1, len - 1);
+    }
+}
+
+static int apply_aux_hook_kv(struct rs_profile_aux_hook *hook, const char *key, const char *raw_value)
+{
+    char val[256];
+
+    snprintf(val, sizeof(val), "%s", raw_value);
+    strip_quotes(val);
+
+    if (strcmp(key, "iface") == 0) {
+        if (strlen(val) >= sizeof(hook->iface)) {
+            RS_LOG_WARN("aux_xdp_hooks: iface '%s' truncated to %zu chars",
+                        val, sizeof(hook->iface) - 1);
+        }
+        snprintf(hook->iface, sizeof(hook->iface), "%s", val);
+    } else if (strcmp(key, "object") == 0) {
+        if (strlen(val) >= sizeof(hook->object)) {
+            RS_LOG_WARN("aux_xdp_hooks: object '%s' truncated to %zu chars",
+                        val, sizeof(hook->object) - 1);
+        }
+        snprintf(hook->object, sizeof(hook->object), "%s", val);
+    } else if (strcmp(key, "program") == 0) {
+        if (strlen(val) >= sizeof(hook->program)) {
+            RS_LOG_WARN("aux_xdp_hooks: program '%s' truncated to %zu chars",
+                        val, sizeof(hook->program) - 1);
+        }
+        snprintf(hook->program, sizeof(hook->program), "%s", val);
+    } else if (strcmp(key, "mode") == 0) {
+        if (strcmp(val, "auto") == 0) {
+            hook->mode = RS_AUX_XDP_MODE_AUTO;
+        } else if (strcmp(val, "native") == 0) {
+            hook->mode = RS_AUX_XDP_MODE_NATIVE;
+        } else if (strcmp(val, "generic") == 0) {
+            hook->mode = RS_AUX_XDP_MODE_GENERIC;
+        } else {
+            RS_LOG_ERROR("aux_xdp_hooks: invalid mode '%s' (expected auto|native|generic)", val);
+            return -EINVAL;
+        }
+    } else if (strcmp(key, "disable_offloads") == 0) {
+        if (strcmp(val, "true") == 0 || strcmp(val, "1") == 0 || strcmp(val, "yes") == 0) {
+            hook->disable_offloads = 1;
+        } else if (strcmp(val, "false") == 0 || strcmp(val, "0") == 0 || strcmp(val, "no") == 0) {
+            hook->disable_offloads = 0;
+        } else {
+            RS_LOG_ERROR("aux_xdp_hooks: invalid disable_offloads '%s'", val);
+            return -EINVAL;
+        }
+    }
+
+    return 0;
+}
+
+static int parse_aux_hook_item(FILE *fp, struct rs_profile_aux_hook *hook)
+{
+    char line[MAX_LINE_LEN];
+    char key[256], value[256];
+
+    while (fgets(line, sizeof(line), fp)) {
+        char line_copy[MAX_LINE_LEN];
+        strncpy(line_copy, line, sizeof(line_copy) - 1);
+        line_copy[sizeof(line_copy) - 1] = '\0';
+
+        remove_comment(line);
+        char *trimmed = trim(line);
+
+        if (strlen(trimmed) == 0) continue;
+
+        if (trimmed[0] == '-' || (line_copy[0] != ' ' && line_copy[0] != '\t' && strchr(trimmed, ':'))) {
+            fseek(fp, -(long)strlen(line_copy), SEEK_CUR);
+            break;
+        }
+
+        if (parse_key_value(trimmed, key, value, sizeof(key)) == 0) {
+            int ret = apply_aux_hook_kv(hook, key, value);
+            if (ret < 0)
+                return ret;
+        }
+    }
+
+    return 0;
+}
+
+static int parse_aux_xdp_hooks(FILE *fp, struct rs_profile *profile)
+{
+    char line[MAX_LINE_LEN];
+    int hook_count = 0;
+
+    while (fgets(line, sizeof(line), fp)) {
+        char line_copy[MAX_LINE_LEN];
+        strncpy(line_copy, line, sizeof(line_copy) - 1);
+        line_copy[sizeof(line_copy) - 1] = '\0';
+
+        remove_comment(line);
+        char *trimmed = trim(line);
+
+        if (strlen(trimmed) == 0) continue;
+
+        if (line_copy[0] != ' ' && line_copy[0] != '\t' && strchr(trimmed, ':')) {
+            fseek(fp, -(long)strlen(line_copy), SEEK_CUR);
+            break;
+        }
+
+        if (trimmed[0] == '-') {
+            struct rs_profile_aux_hook hook;
+            memset(&hook, 0, sizeof(hook));
+            hook.mode = RS_AUX_XDP_MODE_AUTO;
+
+            char *content_after_dash = trim(trimmed + 1);
+            char first_key[256], first_value[256];
+
+            if (strlen(content_after_dash) > 0 &&
+                parse_key_value(content_after_dash, first_key, first_value, sizeof(first_key)) == 0) {
+                int ret = apply_aux_hook_kv(&hook, first_key, first_value);
+                if (ret < 0)
+                    return ret;
+            }
+
+            int ret = parse_aux_hook_item(fp, &hook);
+            if (ret < 0)
+                return ret;
+
+            if (hook.iface[0] == '\0' || hook.object[0] == '\0' || hook.program[0] == '\0') {
+                RS_LOG_ERROR("aux_xdp_hooks[%d]: missing required field (iface, object, program)",
+                             hook_count);
+                return -EINVAL;
+            }
+
+            if (hook_count >= RS_MAX_AUX_HOOKS) {
+                RS_LOG_WARN("aux_xdp_hooks: exceeding max %d entries, ignoring '%s'",
+                            RS_MAX_AUX_HOOKS, hook.iface);
+                continue;
+            }
+
+            profile->aux_hooks[hook_count++] = hook;
+        }
+    }
+
+    profile->aux_hook_count = hook_count;
+    return 0;
+}
+
 /* Load and parse profile from file */
 int profile_load(const char *filename, struct rs_profile *profile)
 {
@@ -1269,6 +1471,9 @@ int profile_load(const char *filename, struct rs_profile *profile)
         } else if (strcmp(key, "vlans") == 0) {
             ret = parse_vlans(fp, profile);
             if (ret < 0) goto error;
+        } else if (strcmp(key, "aux_xdp_hooks") == 0) {
+            ret = parse_aux_xdp_hooks(fp, profile);
+            if (ret < 0) goto error;
         }
     }
     
@@ -1334,6 +1539,8 @@ void profile_print(const struct rs_profile *profile)
     printf("  Statistics: %s\n", profile->settings.stats_enabled ? "enabled" : "disabled");
     printf("  Ringbuf events: %s\n", profile->settings.ringbuf_enabled ? "enabled" : "disabled");
     printf("  Debug: %s\n", profile->settings.debug ? "enabled" : "disabled");
+    if (profile->settings.map_pin_namespace[0] != '\0')
+        printf("  Map pin namespace: %s\n", profile->settings.map_pin_namespace);
     
     if (profile->port_count > 0) {
         printf("\nPort Configurations (%d ports):\n", profile->port_count);

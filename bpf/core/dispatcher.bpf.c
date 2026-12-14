@@ -28,6 +28,22 @@ enum {
 
 char _license[] SEC("license") = "GPL";
 
+/*
+ * Runtime ABI discovery map — pinned to /sys/fs/bpf/rs_meta.
+ *
+ * Single owner: the dispatcher core object. Deliberately NOT in map_defs.h /
+ * rswitch_maps.h so it is not instantiated in every module object.
+ * Populated from user space (rswitch_loader) right after load with
+ * struct rs_abi_meta { abi_major, abi_minor, capabilities, 0, "rswitch X.Y" }.
+ */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct rs_abi_meta);
+    __uint(pinning, LIBBPF_PIN_BY_NAME);
+} rs_meta SEC(".maps");
+
 /* Static zero-initialized templates for efficient reset */
 static const struct rs_ctx INIT_CTX = {0};
 

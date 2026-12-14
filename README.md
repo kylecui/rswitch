@@ -343,9 +343,11 @@ Profiles support `port_defaults` — default VLAN mode, allowed VLANs, and MAC l
 
 ### Advanced Configuration
 
+> **Status**: The two sections below are design proposals only. The current loader does not parse `modules:`-level `config:` or `optional_modules:`, so do not rely on them yet.
+
 #### Custom Module Parameters
 ```yaml
-# [Planned] — module-specific configuration (not yet implemented)
+# [Planned] module-specific configuration (not yet implemented)
 modules:
   - name: "acl"
     config:
@@ -355,7 +357,7 @@ modules:
 
 #### Optional Modules
 ```yaml
-# [Planned] — conditional module loading (not yet implemented)
+# [Planned] conditional module loading (not yet implemented)
 optional_modules:
   - name: "mirror"
     enabled: true
@@ -455,6 +457,8 @@ RS_EMIT_EVENT(&evt, sizeof(evt));
 ### 🛠️ Development
 - **[Architecture](docs/development/Architecture.md)** — Dual-pipeline architecture deep-dive
 - **[Module Developer Guide](docs/development/Module_Developer_Guide.md)** — Complete module authoring guide
+- **[Module Dispatch & Slots](docs/development/Module_Developer_Guide.md#ingress-vs-egress-dispatch-and-slot-semantics)**: Ingress/egress dispatch, fail-closed tail calls, and slot semantics
+- **[Aux XDP Hooks](docs/development/Aux_XDP_Hooks.md)**: Declarative attachment of non-pipeline XDP programs
 - **[API Reference](docs/development/API_Reference.md)** — Macros, structs, maps, helpers, flags
 - **[ABI Stability Policy](docs/development/ABI_POLICY.md)** — Version semantics, stability tiers, deprecation rules
 - **[Map Pinning Convention](docs/development/MAP_PINNING.md)** — BPF map pin path standards
@@ -480,16 +484,28 @@ rswitch/
 
 ## ⚠️ Known Limitations
 
-The following features are documented or referenced but **not yet fully implemented**:
+The following features are documented or referenced but **not yet implemented** in the current tree:
 
 | Feature | Status | Tracking |
 |---------|--------|----------|
 | Stateful ACL with connection tracking | Planned | [Product Backlog 2.2](docs/backlog/product-backlog.md) |
 | Ingress QoS traffic classification module | Planned | [Product Backlog 3.1](docs/backlog/product-backlog.md) |
 | QinQ double VLAN tagging | Planned | [Product Backlog 1.1](docs/backlog/product-backlog.md) |
-| Robust hot-reload with atomic replacement | ✅ Implemented | [Hot-Reload Documentation](docs/development/Hot_Reload.md) |
-| Per-module `config:` in YAML profiles | Planned (v2.1) | [Platform Backlog 1.3](docs/backlog/platform-backlog.md) |
+| Per-module `config:` in YAML profiles | Planned | [Platform Backlog 1.3](docs/backlog/platform-backlog.md) |
 | Conditional `optional_modules:` loading | Planned | [Platform Backlog 1.2](docs/backlog/platform-backlog.md) |
+
+### Recently Implemented
+
+These capabilities are implemented in the current tree and are no longer limitations:
+
+| Capability | Notes | Docs |
+|------------|-------|------|
+| Hot-reload with atomic replacement | Atomic `prog_array` swap, no XDP detach | [Hot Reload](docs/development/Hot_Reload.md) |
+| Auxiliary XDP hooks | Declarative `aux_xdp_hooks:` for non-pipeline XDP programs | [Aux XDP Hooks](docs/development/Aux_XDP_Hooks.md) |
+| Map pin namespace | `settings.map_pin_namespace` and `--pin-namespace` for per-project map isolation | [Map Pinning](docs/development/MAP_PINNING.md) |
+| Pipeline manifest | Runtime `/run/rswitch/pipeline_manifest.json` with slot discovery | [Module Dispatch & Slots](docs/development/Module_Developer_Guide.md#ingress-vs-egress-dispatch-and-slot-semantics) |
+| User stage ranges | User modules: ingress 200-299, egress 400-499 | [ABI Policy](docs/development/ABI_POLICY.md) |
+| ABI v2.1 | Reserved partition (USER bytes 0-47, CORE bytes 48-63), `RS_DROP_UNHANDLED` | [ABI Policy](docs/development/ABI_POLICY.md) |
 
 > See the [Backlog](#-backlog) section for the full roadmap.
 

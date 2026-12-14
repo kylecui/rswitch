@@ -29,9 +29,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <errno.h>
 #include <unistd.h>
 #include <getopt.h>
+#include <sys/stat.h>
 
 #include <bpf/libbpf.h>
 #include <bpf/bpf.h>
@@ -48,7 +50,7 @@
 
 /* From rswitch_loader.c */
 #define RS_ABI_VERSION_MAJOR 2
-#define RS_ABI_VERSION_MINOR 0
+#define RS_ABI_VERSION_MINOR 1
 #define RS_ABI_VERSION ((RS_ABI_VERSION_MAJOR << 16) | RS_ABI_VERSION_MINOR)
 #define RS_ABI_MAJOR(v) ((v) >> 16)
 #define RS_ABI_MINOR(v) ((v) & 0xFFFF)
@@ -91,6 +93,7 @@ struct reload_ctx {
     /* Options */
     int verbose;
     int dry_run;  /* Validate but don't apply */
+    char pin_namespace[64];
 };
 
 struct verified_module {
@@ -203,24 +206,19 @@ static int read_module_metadata(const char *path, struct rs_module_desc *desc)
                 }
 
                 if (mod_major != RS_ABI_VERSION_MAJOR) {
-                    RS_LOG_ERROR("ABI major mismatch in %s: platform=%u.%u module=%u.%u (raw=%u)",
-                                 path,
-                                 RS_ABI_VERSION_MAJOR,
-                                 RS_ABI_VERSION_MINOR,
-                                 mod_major,
-                                 mod_minor,
-                                 desc->abi_version);
+                    RS_LOG_ERROR("ABI REJECT: module %s requires ABI %u.%u, platform is %u.%u "
+                                 "(major mismatch; rebuild the module against the current SDK)",
+                                 path, mod_major, mod_minor,
+                                 RS_ABI_VERSION_MAJOR, RS_ABI_VERSION_MINOR);
                     bpf_object__close(obj);
                     return -1;
                 }
 
                 if (mod_minor > RS_ABI_VERSION_MINOR) {
-                    RS_LOG_ERROR("ABI minor too new in %s: platform=%u.%u module=%u.%u",
-                                 path,
-                                 RS_ABI_VERSION_MAJOR,
-                                 RS_ABI_VERSION_MINOR,
-                                 mod_major,
-                                 mod_minor);
+                    RS_LOG_ERROR("ABI REJECT: module %s requires ABI %u.%u, platform is %u.%u "
+                                 "(module needs a newer minor; rebuild against the current SDK)",
+                                 path, mod_major, mod_minor,
+                                 RS_ABI_VERSION_MAJOR, RS_ABI_VERSION_MINOR);
                     bpf_object__close(obj);
                     return -1;
                 }
@@ -530,12 +528,88 @@ static struct bpf_program *find_xdp_program(struct bpf_object *obj, const char *
     return NULL;
 }
 
+static int validate_pin_namespace(const char *ns)
+{
+    size_t len;
+
+    if (!ns || ns[0] == '\0')
+        return -EINVAL;
+
+    len = strlen(ns);
+    if (len >= 64)
+        return -EINVAL;
+
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)ns[i];
+        if (!isalnum(c) && c != '_' && c != '-')
+            return -EINVAL;
+    }
+
+    return 0;
+}
+
+static int apply_pin_namespace(struct bpf_object *obj, const char *mod_name,
+                               const char *pin_ns)
+{
+    struct bpf_map *map;
+    char ns_dir[256];
+    int ns_dir_ready = 0;
+
+    if (!obj || !pin_ns || pin_ns[0] == '\0')
+        return 0;
+
+    snprintf(ns_dir, sizeof(ns_dir), "%s/%s", BPF_PIN_PATH, pin_ns);
+
+    bpf_object__for_each_map(map, obj) {
+        const char *name = bpf_map__name(map);
+        char pin_path[512];
+        int ret;
+
+        if (!name || bpf_map__is_internal(map))
+            continue;
+        if (!bpf_map__pin_path(map))
+            continue;
+        if (strncmp(name, "rs_", 3) == 0 || strcmp(name, "qinq_config_map") == 0)
+            continue;
+
+        if (!ns_dir_ready) {
+            struct stat st;
+            if (stat(ns_dir, &st) == 0) {
+                if (!S_ISDIR(st.st_mode)) {
+                    RS_LOG_ERROR("%s exists but is not a directory", ns_dir);
+                    return -1;
+                }
+            } else if (mkdir(ns_dir, 0755) && errno != EEXIST) {
+                RS_LOG_ERROR("Failed to create pin namespace dir %s: %s",
+                             ns_dir, strerror(errno));
+                return -1;
+            }
+            ns_dir_ready = 1;
+        }
+
+        ret = snprintf(pin_path, sizeof(pin_path), "%s/%s", ns_dir, name);
+        if (ret < 0 || (size_t)ret >= sizeof(pin_path)) {
+            RS_LOG_ERROR("Pin path too long for %s/%s", mod_name, name);
+            return -1;
+        }
+
+        ret = bpf_map__set_pin_path(map, pin_path);
+        if (ret) {
+            RS_LOG_ERROR("Failed to set pin path %s for %s: %s",
+                         pin_path, name, strerror(-ret));
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
 static int verify_module_before_swap(struct reload_ctx *ctx, const char *module_path,
                                      const char *expected_module_name, __u32 expected_hook,
                                      int dry_run, struct verified_module *out)
 {
     LIBBPF_OPTS(bpf_object_open_opts, opts,
-        .pin_root_path = "/sys/fs/bpf",
+        .pin_root_path = BPF_PIN_PATH,
     );
     int err;
 
@@ -564,6 +638,12 @@ static int verify_module_before_swap(struct reload_ctx *ctx, const char *module_
     if (err) {
         out->obj = NULL;
         RS_LOG_ERROR("Failed to open %s: %s", module_path, strerror(-err));
+        return -1;
+    }
+
+    if (apply_pin_namespace(out->obj, expected_module_name, ctx->pin_namespace) < 0) {
+        bpf_object__close(out->obj);
+        out->obj = NULL;
         return -1;
     }
 
@@ -961,10 +1041,11 @@ static void usage(const char *prog)
         "  verify <stages...>  Verify pipeline integrity for given stages\n"
         "\n"
         "Options:\n"
-        "  -p, --prog-fd <fd>  File descriptor of rs_progs map (auto-detected if omitted)\n"
-        "  -n, --dry-run       Validate but don't apply changes\n"
-        "  -v, --verbose       Verbose output\n"
-        "  -h, --help          Show this help\n"
+        "  -p, --prog-fd <fd>      File descriptor of rs_progs map (auto-detected if omitted)\n"
+        "  --pin-namespace <ns>    Pin non-rs_* module maps under /sys/fs/bpf/<ns>/ (or RSWITCH_PIN_NAMESPACE)\n"
+        "  -n, --dry-run           Validate but don't apply changes\n"
+        "  -v, --verbose           Verbose output\n"
+        "  -h, --help              Show this help\n"
         "\n"
         "Examples:\n"
         "  # List currently loaded modules (auto-detects rs_progs):\n"
@@ -998,9 +1079,11 @@ int main(int argc, char **argv)
     }
 
     if (strcmp(argv[1], "-r") == 0 || strcmp(argv[1], "--reload") == 0) {
+        enum { OPT_PIN_NAMESPACE = 256 };
         static struct option long_options[] = {
             {"reload", required_argument, NULL, 'r'},
             {"prog-fd", required_argument, NULL, 'p'},
+            {"pin-namespace", required_argument, NULL, OPT_PIN_NAMESPACE},
             {"dry-run", no_argument, NULL, 'n'},
             {"verbose", no_argument, NULL, 'v'},
             {"help", no_argument, NULL, 'h'},
@@ -1018,6 +1101,14 @@ int main(int argc, char **argv)
                 break;
             case 'p':
                 ctx.rs_progs_fd = atoi(optarg);
+                break;
+            case OPT_PIN_NAMESPACE:
+                if (validate_pin_namespace(optarg) < 0) {
+                    RS_LOG_ERROR("Invalid --pin-namespace '%s' (allowed: [A-Za-z0-9_-], non-empty)",
+                                 optarg);
+                    return 1;
+                }
+                snprintf(ctx.pin_namespace, sizeof(ctx.pin_namespace), "%s", optarg);
                 break;
             case 'n':
                 ctx.dry_run = 1;
@@ -1045,6 +1136,20 @@ int main(int argc, char **argv)
                 continue;
             }
 
+            if (strcmp(argv[i], "--pin-namespace") == 0) {
+                if (++i >= argc) {
+                    RS_LOG_ERROR("Missing argument for %s", argv[i - 1]);
+                    return 1;
+                }
+                if (validate_pin_namespace(argv[i]) < 0) {
+                    RS_LOG_ERROR("Invalid --pin-namespace '%s' (allowed: [A-Za-z0-9_-], non-empty)",
+                                 argv[i]);
+                    return 1;
+                }
+                snprintf(ctx.pin_namespace, sizeof(ctx.pin_namespace), "%s", argv[i]);
+                continue;
+            }
+
             if (strcmp(argv[i], "-n") == 0 || strcmp(argv[i], "--dry-run") == 0) {
                 ctx.dry_run = 1;
                 continue;
@@ -1067,6 +1172,18 @@ int main(int argc, char **argv)
                     stages[num_stages++] = atoi(argv[i]);
                 }
             }
+        }
+    }
+
+    if (ctx.pin_namespace[0] == '\0') {
+        const char *env_ns = getenv("RSWITCH_PIN_NAMESPACE");
+        if (env_ns && env_ns[0] != '\0') {
+            if (validate_pin_namespace(env_ns) < 0) {
+                RS_LOG_ERROR("Invalid RSWITCH_PIN_NAMESPACE '%s' (allowed: [A-Za-z0-9_-], non-empty)",
+                             env_ns);
+                return 1;
+            }
+            snprintf(ctx.pin_namespace, sizeof(ctx.pin_namespace), "%s", env_ns);
         }
     }
 

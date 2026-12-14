@@ -37,6 +37,7 @@
 #include <fcntl.h>
 #include <sched.h>
 #include <dirent.h>
+#include <time.h>
 
 #ifdef HAVE_SYSTEMD
 #include <systemd/sd-daemon.h>
@@ -46,48 +47,22 @@
 #include <bpf/bpf.h>
 
 #include "profile_parser.h"
+#include "aux_hooks.h"
 #include "rs_log.h"
 #include "../lifecycle/lifecycle.h"
 
 extern int profile_load_with_inheritance(const char *path, struct rs_profile *profile) __attribute__((weak));
 
-/* Copy necessary structure definitions (user-space safe versions) */
-#define RS_ABI_VERSION_MAJOR 2
-#define RS_ABI_VERSION_MINOR 0
-#define RS_ABI_VERSION ((RS_ABI_VERSION_MAJOR << 16) | RS_ABI_VERSION_MINOR)
-#define RS_ABI_VERSION_1 1
-#define RS_ABI_MAJOR(v) ((v) >> 16)
-#define RS_ABI_MINOR(v) ((v) & 0xFFFF)
-#define RS_HOOK_XDP_INGRESS 0
-#define RS_HOOK_XDP_EGRESS 1
-#define RS_STAGE_USER_INGRESS_MIN 200
-#define RS_STAGE_USER_INGRESS_MAX 299
-#define RS_STAGE_USER_EGRESS_MIN  400
-#define RS_STAGE_USER_EGRESS_MAX  499
-#define RS_MAX_DEPS 4
-#define RS_DEP_NAME_LEN 32
+#include <rswitch_abi.h>
+
+#define RS_META_MAP_NAME "rs_meta"
+#define RS_META_PIN_PATH BPF_PIN_PATH "/" RS_META_MAP_NAME
 
 /* VLAN mode enumeration (must match bpf/core/map_defs.h) */
 #define RS_VLAN_MODE_OFF    0
 #define RS_VLAN_MODE_ACCESS 1
 #define RS_VLAN_MODE_TRUNK  2
 #define RS_VLAN_MODE_HYBRID 3
-
-/* MUST match bpf/core/module_abi.h exactly! */
-struct rs_module_desc {
-    __u32 abi_version;      /* Must be RS_ABI_VERSION */
-    __u32 hook;             /* enum rs_hook_point */
-    __u32 stage;            /* Pipeline stage (lower = earlier) */
-    __u32 flags;            /* Capability flags (RS_FLAG_*) */
-    char  name[32];         /* Module name (for logging/debug) */
-    char  description[64];  /* Human-readable description */
-    __u32 reserved[4];      /* Reserved for future use */
-} __attribute__((aligned(8)));
-
-struct rs_module_deps {
-    __u32 dep_count;
-    char deps[RS_MAX_DEPS][RS_DEP_NAME_LEN];
-} __attribute__((aligned(8)));
 
 struct rs_port_config {
     __u32 ifindex;
@@ -158,6 +133,8 @@ struct rs_diag_target {
 #define MAX_MODULES 64
 #define MAX_INTERFACES 64
 #define BPF_PIN_PATH "/sys/fs/bpf"
+#define PIPELINE_MANIFEST_DIR "/run/rswitch"
+#define PIPELINE_MANIFEST_PATH "/run/rswitch/pipeline_manifest.json"
 
 /* Runtime-resolved paths (initialized from RSWITCH_HOME env var) */
 static char g_rswitch_home[256] = ".";
@@ -197,6 +174,7 @@ struct loaded_module {
     struct bpf_program *prog;
     int prog_fd;
     int stage;
+    int prog_array_slot;
 };
 
 /* Global loader state */
@@ -236,6 +214,7 @@ struct loader_ctx {
     __u32 xdp_flags;
     char mode[32];
     char profile_path[256];
+    char pin_namespace[64];
     struct rs_profile profile;
     int use_profile;
     int verbose;
@@ -253,6 +232,9 @@ struct loader_ctx {
     int veth_egress_enabled;
     
     __u32 mgmt_ifindex;
+    int mgmt_veth_created;
+
+    struct rs_aux_hooks_state aux_hooks;
 };
 
 static volatile int keep_running = 1;
@@ -310,11 +292,17 @@ static int create_pin_dir(const char *path)
     return 0;
 }
 
+#define RS_MOD_READ_OK        0
+#define RS_MOD_READ_NOT_MOD  -1
+#define RS_MOD_READ_ABI      -2
+
 /* Read .rodata.mod section from BPF object to extract module metadata
  * 
  * This is the core auto-discovery mechanism. Each module embeds its
  * rs_module_desc in a .rodata.mod ELF section via RS_DECLARE_MODULE macro.
  */
+static int rs_abi_negotiate_module(__u32 abi_version, const char *path);
+
 static int read_module_metadata(const char *path, struct rs_module_desc *desc)
 {
     struct bpf_object *obj;
@@ -350,40 +338,68 @@ static int read_module_metadata(const char *path, struct rs_module_desc *desc)
             }
             
             memcpy(desc, data, sizeof(*desc));
+            desc->name[sizeof(desc->name) - 1] = '\0';
+            desc->description[sizeof(desc->description) - 1] = '\0';
             bpf_object__close(obj);
-            
-            {
-                __u32 mod_major = RS_ABI_MAJOR(desc->abi_version);
-                __u32 mod_minor = RS_ABI_MINOR(desc->abi_version);
-                __u32 plat_major = RS_ABI_VERSION_MAJOR;
-                __u32 plat_minor = RS_ABI_VERSION_MINOR;
 
-                if (mod_major == 0 && desc->abi_version == RS_ABI_VERSION_1) {
-                    mod_major = 1;
-                    mod_minor = 0;
-                }
+            if (rs_abi_negotiate_module(desc->abi_version, path) < 0)
+                return RS_MOD_READ_ABI;
 
-                if (mod_major != plat_major) {
-                    RS_LOG_ERROR("Module %s ABI major mismatch: platform %u.%u, module %u.%u (raw=%u)",
-                                 path, plat_major, plat_minor, mod_major, mod_minor,
-                                 desc->abi_version);
-                    return -1;
-                }
-
-                if (mod_minor > plat_minor) {
-                    RS_LOG_WARN("Module %s requires newer ABI minor: platform %u.%u, module %u.%u",
-                                path, plat_major, plat_minor, mod_major, mod_minor);
-                    return -1;
-                }
-            }
-            
-            return 0;
+            return RS_MOD_READ_OK;
         }
     }
-    
+
     bpf_object__close(obj);
     RS_LOG_WARN("No .rodata.mod section found in %s (not a module?)", path);
-    return -1;
+    return RS_MOD_READ_NOT_MOD;
+}
+
+/*
+ * Load-time ABI negotiation — enforced, not advisory.
+ *
+ *   mod_major != plat_major         -> REJECT (breaking change; rebuild)
+ *   mod_minor  >  plat_minor        -> REJECT (module needs features this
+ *                                      platform lacks; rebuild)
+ *   mod_minor  <= plat_minor        -> ACCEPT (older minor is compatible)
+ *
+ * `abi_version` in a module descriptor is the ABI the module was COMPILED
+ * against. Within a MAJOR, newer minors only add fields/flags, so an older
+ * module is a strict subset of what the platform provides.
+ *
+ * Returns 0 on accept, -1 on reject (reason already logged).
+ */
+static int rs_abi_negotiate_module(__u32 abi_version, const char *path)
+{
+    __u32 mod_major = RS_ABI_MAJOR(abi_version);
+    __u32 mod_minor = RS_ABI_MINOR(abi_version);
+    __u32 plat_major = RS_ABI_VERSION_MAJOR;
+    __u32 plat_minor = RS_ABI_VERSION_MINOR;
+
+    /* Legacy ABI v1.0 descriptors stored the bare integer 1. */
+    if (mod_major == 0 && abi_version == 1) {
+        mod_major = 1;
+        mod_minor = 0;
+    }
+
+    if (mod_major != plat_major) {
+        RS_LOG_ERROR("ABI REJECT: module %s requires ABI %u.%u, platform is %u.%u; "
+                     "rebuild (major mismatch)",
+                     path, mod_major, mod_minor, plat_major, plat_minor);
+        return -1;
+    }
+
+    if (mod_minor > plat_minor) {
+        RS_LOG_ERROR("ABI REJECT: module %s requires ABI %u.%u, platform is %u.%u; rebuild",
+                     path, mod_major, mod_minor, plat_major, plat_minor);
+        return -1;
+    }
+
+    if (mod_minor < plat_minor) {
+        RS_LOG_DEBUG("ABI accept: module %s ABI %u.%u (older minor, compatible with platform %u.%u)",
+                     path, mod_major, mod_minor, plat_major, plat_minor);
+    }
+
+    return 0;
 }
 
 static int read_module_deps(const char *path, struct rs_module_deps *deps)
@@ -559,7 +575,8 @@ static int discover_modules(struct loader_ctx *ctx)
         
         /* Try to read module metadata */
         struct rs_module_desc desc;
-        if (read_module_metadata(path, &desc) == 0) {
+        int mret = read_module_metadata(path, &desc);
+        if (mret == RS_MOD_READ_OK) {
             struct rs_module_deps deps = {};
             const struct rs_profile_module_entry *profile_entry = NULL;
             int effective_stage = desc.stage;
@@ -625,6 +642,8 @@ static int discover_modules(struct loader_ctx *ctx)
             memcpy(&ctx->modules[count].desc, &desc, sizeof(desc));
             memcpy(&ctx->modules[count].deps, &deps, sizeof(deps));
             ctx->modules[count].stage = effective_stage;
+            ctx->modules[count].prog_fd = -1;
+            ctx->modules[count].prog_array_slot = -1;
             
             if (ctx->verbose) {
                 const int optional_module = profile_entry && profile_entry->optional;
@@ -659,6 +678,23 @@ static int discover_modules(struct loader_ctx *ctx)
             }
             
             count++;
+        } else if (mret == RS_MOD_READ_ABI) {
+            /* Refuse to start with a stale/incompatible module in the pipeline.
+             * Without a profile every discovered module is loaded, and with one
+             * only modules the profile references matter; an unrelated stale
+             * object on disk must not block the load. */
+            int wanted = !ctx->use_profile ||
+                         strcmp(desc.name, "egress_final") == 0 ||
+                         is_module_in_profile(desc.name, &ctx->profile);
+
+            if (wanted) {
+                RS_LOG_ERROR("Module %s is ABI-incompatible; refusing to load pipeline (see ABI REJECT above)",
+                             desc.name[0] ? desc.name : entry->d_name);
+                closedir(dir);
+                return -1;
+            }
+            RS_LOG_WARN("Ignoring ABI-incompatible module %s (not referenced by profile)",
+                        desc.name[0] ? desc.name : entry->d_name);
         }
     }
     
@@ -935,6 +971,45 @@ static int load_core_programs(struct loader_ctx *ctx)
     return 0;
 }
 
+/*
+ * Publish runtime ABI metadata into rs_meta[0].
+ *
+ * rs_meta is owned by the dispatcher object (pinned at /sys/fs/bpf/rs_meta),
+ * so external tools can discover the running ABI + capabilities without
+ * linking the SDK. Written once, right after the dispatcher is loaded and
+ * before any module is loaded. Failure is non-fatal: the datapath does not
+ * read this map.
+ */
+static int publish_abi_meta(struct loader_ctx *ctx)
+{
+    struct bpf_map *map = bpf_object__find_map_by_name(ctx->dispatcher_obj, RS_META_MAP_NAME);
+    struct rs_abi_meta meta;
+    __u32 key = 0;
+
+    if (!map) {
+        RS_LOG_WARN("%s not found in dispatcher object; ABI metadata not published", RS_META_MAP_NAME);
+        return -1;
+    }
+
+    memset(&meta, 0, sizeof(meta));
+    meta.abi_major = RS_ABI_VERSION_MAJOR;
+    meta.abi_minor = RS_ABI_VERSION_MINOR;
+    meta.capabilities = RS_CAPS_IMPLEMENTED;
+    meta.reserved = 0;
+    snprintf(meta.version, sizeof(meta.version), "rswitch %u.%u",
+             RS_ABI_VERSION_MAJOR, RS_ABI_VERSION_MINOR);
+
+    int meta_fd = bpf_map__fd(map);
+    if (meta_fd < 0 || bpf_map_update_elem(meta_fd, &key, &meta, BPF_ANY)) {
+        RS_LOG_WARN("Failed to write %s: %s", RS_META_MAP_NAME, strerror(errno));
+        return -1;
+    }
+
+    printf("ABI meta: %s %u.%u caps=0x%x -> %s\n",
+           meta.version, meta.abi_major, meta.abi_minor, meta.capabilities, RS_META_PIN_PATH);
+    return 0;
+}
+
 /* Get file descriptors for pinned maps */
 static int get_pinned_maps(struct loader_ctx *ctx)
 {
@@ -1118,6 +1193,77 @@ struct dhcp_snoop_config_loader {
     __u32 pad;
 };
 
+static int open_pinned_module_map(const struct loader_ctx *ctx, const char *map_name)
+{
+    char path[512];
+    int fd;
+
+    if (ctx && ctx->pin_namespace[0] != '\0' && strncmp(map_name, "rs_", 3) != 0) {
+        snprintf(path, sizeof(path), "%s/%s/%s",
+                 BPF_PIN_PATH, ctx->pin_namespace, map_name);
+        fd = bpf_obj_get(path);
+        if (fd >= 0)
+            return fd;
+    }
+
+    snprintf(path, sizeof(path), "%s/%s", BPF_PIN_PATH, map_name);
+    return bpf_obj_get(path);
+}
+
+static int apply_module_map_pin_namespace(const struct loader_ctx *ctx,
+                                          struct bpf_object *obj,
+                                          const char *mod_name)
+{
+    struct bpf_map *map;
+    char ns_dir[256];
+    int ns_dir_ready = 0;
+
+    if (!ctx || !obj || ctx->pin_namespace[0] == '\0')
+        return 0;
+
+    snprintf(ns_dir, sizeof(ns_dir), "%s/%s", BPF_PIN_PATH, ctx->pin_namespace);
+
+    bpf_object__for_each_map(map, obj) {
+        const char *name = bpf_map__name(map);
+        char pin_path[512];
+        int ret;
+
+        if (!name || bpf_map__is_internal(map))
+            continue;
+        if (!bpf_map__pin_path(map))
+            continue;
+        if (strncmp(name, "rs_", 3) == 0)
+            continue;
+        if (ctx->dispatcher_obj && bpf_object__find_map_by_name(ctx->dispatcher_obj, name))
+            continue;
+
+        if (!ns_dir_ready) {
+            if (create_pin_dir(ns_dir) < 0)
+                return -1;
+            ns_dir_ready = 1;
+        }
+
+        ret = snprintf(pin_path, sizeof(pin_path), "%s/%s", ns_dir, name);
+        if (ret < 0 || (size_t)ret >= sizeof(pin_path)) {
+            RS_LOG_ERROR("[%s] Pin path too long for map %s in namespace %s",
+                         mod_name, name, ctx->pin_namespace);
+            return -1;
+        }
+
+        ret = bpf_map__set_pin_path(map, pin_path);
+        if (ret) {
+            RS_LOG_ERROR("[%s] Failed to set pin path %s for map %s: %s",
+                         mod_name, pin_path, name, strerror(-ret));
+            return -1;
+        }
+
+        RS_LOG_DEBUG("[%s] Namespaced map pin path: %s -> %s",
+                     mod_name, name, pin_path);
+    }
+
+    return 0;
+}
+
 static void dhcp_snoop_prepopulate(struct loader_ctx *ctx)
 {
     struct rs_profile_dhcp_snooping *ds = &ctx->profile.dhcp_snooping;
@@ -1125,8 +1271,8 @@ static void dhcp_snoop_prepopulate(struct loader_ctx *ctx)
     if (!ds->enabled)
         return;
 
-    int cfg_fd = bpf_obj_get("/sys/fs/bpf/dhcp_snoop_config_map");
-    int tp_fd = bpf_obj_get("/sys/fs/bpf/dhcp_trusted_ports_map");
+    int cfg_fd = open_pinned_module_map(ctx, "dhcp_snoop_config_map");
+    int tp_fd = open_pinned_module_map(ctx, "dhcp_trusted_ports_map");
 
     if (tp_fd >= 0) {
         int populated = 0;
@@ -1242,6 +1388,12 @@ static int load_modules(struct loader_ctx *ctx)
                 RS_LOG_WARN("Failed to reuse shared maps for %s", mod->name);
             }
         }
+
+        if (apply_module_map_pin_namespace(ctx, mod->obj, mod->name) < 0) {
+            bpf_object__close(mod->obj);
+            mod->obj = NULL;
+            return -1;
+        }
         
         /* Load BPF object */
         err = bpf_object__load(mod->obj);
@@ -1293,6 +1445,9 @@ static int build_prog_array(struct loader_ctx *ctx)
     
     /* Sort modules by stage number */
     qsort(ctx->modules, ctx->num_modules, sizeof(struct loaded_module), compare_modules);
+
+    for (i = 0; i < ctx->num_modules; i++)
+        ctx->modules[i].prog_array_slot = -1;
     
     printf("\nBuilding tail-call pipeline:\n");
     
@@ -1335,6 +1490,7 @@ static int build_prog_array(struct loader_ctx *ctx)
                          mod->name, ingress_idx, strerror(errno));
             return -1;
         }
+        mod->prog_array_slot = ingress_idx;
         
         /* Build chain: find next ingress module */
         int next_ingress_idx = -1;
@@ -1384,6 +1540,7 @@ static int build_prog_array(struct loader_ctx *ctx)
                          mod->name, egress_slot, strerror(errno));
             return -1;
         }
+        mod->prog_array_slot = egress_slot;
         
         /* Remember first egress module's slot for devmap hook entry point */
         if (first_egress_prog_idx < 0) {
@@ -1856,13 +2013,11 @@ static int initialize_vlan_map(struct loader_ctx *ctx)
 static int initialize_qos_config(struct loader_ctx *ctx)
 {
     int err;
-    char path[256];
     int qos_config_ext_fd = -1;
     int qos_config_fd = -1;
     
     /* Try to open qos_config_ext_map (pinned by egress_qos module) */
-    snprintf(path, sizeof(path), "%s/qos_config_ext_map", BPF_PIN_PATH);
-    qos_config_ext_fd = bpf_obj_get(path);
+    qos_config_ext_fd = open_pinned_module_map(ctx, "qos_config_ext_map");
     
     if (qos_config_ext_fd < 0) {
         /* QoS module not loaded, skip initialization */
@@ -1873,8 +2028,7 @@ static int initialize_qos_config(struct loader_ctx *ctx)
     }
     
     /* Try to open qos_config_map (shared with afxdp_redirect) */
-    snprintf(path, sizeof(path), "%s/qos_config_map", BPF_PIN_PATH);
-    qos_config_fd = bpf_obj_get(path);
+    qos_config_fd = open_pinned_module_map(ctx, "qos_config_map");
     
     printf("Initializing QoS configuration:\n");
     
@@ -2167,7 +2321,6 @@ static int populate_devmaps(struct loader_ctx *ctx)
     int i, err;
     int xdp_devmap_fd = -1, afxdp_devmap_fd = -1;
     int egress_prog_fd = ctx->egress_fd;  /* Egress already loaded in load_core_programs() */
-    char path[256];
     
     if (egress_prog_fd < 0) {
         RS_LOG_WARN("Egress program not loaded - VLAN isolation will NOT work!");
@@ -2190,8 +2343,7 @@ static int populate_devmaps(struct loader_ctx *ctx)
     }
     
     /* Open AF_XDP devmap */
-    snprintf(path, sizeof(path), "%s/afxdp_devmap", BPF_PIN_PATH);
-    afxdp_devmap_fd = bpf_obj_get(path);
+    afxdp_devmap_fd = open_pinned_module_map(ctx, "afxdp_devmap");
     if (afxdp_devmap_fd < 0) {
         /* Try finding in loaded modules */
         for (i = 0; i < ctx->num_modules; i++) {
@@ -2264,13 +2416,100 @@ static int populate_devmaps(struct loader_ctx *ctx)
     return 0;
 }
 
+static int is_module_loaded(const struct loader_ctx *ctx, const char *module_name)
+{
+    for (int i = 0; i < ctx->num_modules; i++) {
+        if (ctx->modules[i].obj && strcmp(ctx->modules[i].name, module_name) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int should_enable_veth_egress(const struct loader_ctx *ctx,
+                                     const char **skip_reason)
+{
+    if (!ctx->use_profile) {
+        if (skip_reason)
+            *skip_reason = "no profile loaded";
+        return 0;
+    }
+    if (!ctx->profile.voqd.enabled) {
+        if (skip_reason)
+            *skip_reason = "VOQ/veth-egress disabled";
+        return 0;
+    }
+    if (!ctx->profile.voqd.use_veth_egress) {
+        if (skip_reason)
+            *skip_reason = "voqd_config.use_veth_egress is false";
+        return 0;
+    }
+    if (!is_module_loaded(ctx, "afxdp_redirect")) {
+        if (skip_reason)
+            *skip_reason = "afxdp_redirect module not in pipeline";
+        return 0;
+    }
+    return 1;
+}
+
+static int should_enable_mgmt_veth(const struct loader_ctx *ctx,
+                                   const char **skip_reason)
+{
+    if (!ctx->use_profile) {
+        if (skip_reason)
+            *skip_reason = "no profile loaded";
+        return 0;
+    }
+    if (!ctx->profile.mgmt.enabled) {
+        if (skip_reason)
+            *skip_reason = "management.enabled is false";
+        return 0;
+    }
+    if (!ctx->profile.mgmt.use_namespace) {
+        if (skip_reason)
+            *skip_reason = "management.use_namespace is false";
+        return 0;
+    }
+    return 1;
+}
+
+static void log_virtual_interface_summary(const struct loader_ctx *ctx)
+{
+    const char *veth_reason = NULL;
+    const char *mgmt_reason = NULL;
+
+    printf("\nVirtual interfaces summary:\n");
+    if (ctx->veth_egress_enabled && ctx->veth_out_ifindex > 0) {
+        printf("  veth_voq_out (veth_egress): attached (ifindex=%u)\n",
+               ctx->veth_out_ifindex);
+    } else if (!should_enable_veth_egress(ctx, &veth_reason)) {
+        printf("  veth_voq_out (veth_egress): skipped (%s)\n", veth_reason);
+    } else {
+        printf("  veth_voq_out (veth_egress): disabled (veth_voq_out unavailable or attach failed)\n");
+    }
+
+    if (ctx->mgmt_ifindex > 0) {
+        const char *ns = ctx->profile.mgmt.namespace_name[0]
+                         ? ctx->profile.mgmt.namespace_name
+                         : "rswitch-mgmt";
+        printf("  mgmt-br / mgmt0: created and attached (ifindex=%u, ns=%s)\n",
+               ctx->mgmt_ifindex, ns);
+    } else if (!should_enable_mgmt_veth(ctx, &mgmt_reason)) {
+        printf("  mgmt-br / mgmt0: skipped (%s)\n", mgmt_reason);
+    } else {
+        printf("  mgmt-br / mgmt0: not created (setup failed)\n");
+    }
+}
+
 static int setup_veth_egress(struct loader_ctx *ctx)
 {
     char path[256];
+    const char *skip_reason = NULL;
     int err;
     
-    if (!ctx->veth_egress_enabled)
+    if (!ctx->veth_egress_enabled || !should_enable_veth_egress(ctx, &skip_reason)) {
+        ctx->veth_egress_enabled = 0;
         return 0;
+    }
     
     ctx->veth_out_ifindex = if_nametoindex("veth_voq_out");
     if (ctx->veth_out_ifindex == 0) {
@@ -2284,6 +2523,7 @@ static int setup_veth_egress(struct loader_ctx *ctx)
     err = libbpf_get_error(ctx->veth_egress_obj);
     if (err) {
         RS_LOG_WARN("Failed to open veth_egress.bpf.o: %s", strerror(-err));
+        ctx->veth_egress_obj = NULL;
         ctx->veth_egress_enabled = 0;
         return 0;
     }
@@ -2381,15 +2621,17 @@ static int setup_mgmt_veth(struct loader_ctx *ctx)
     const char *veth_host = "mgmt-br";
     const char *veth_ns = "mgmt0";
     const char *ns_name;
+    const char *skip_reason = NULL;
     __u16 mgmt_vlan;
 
     RS_LOG_INFO("setup_mgmt_veth: use_profile=%d mgmt.enabled=%d mgmt.use_namespace=%d",
                 ctx->use_profile, ctx->profile.mgmt.enabled,
                 ctx->profile.mgmt.use_namespace);
 
-    if (!ctx->use_profile || !ctx->profile.mgmt.enabled ||
-        !ctx->profile.mgmt.use_namespace)
+    if (!should_enable_mgmt_veth(ctx, &skip_reason)) {
+        printf("  Skipping mgmt-br / mgmt0 (%s)\n", skip_reason);
         return 0;
+    }
 
     ns_name = ctx->profile.mgmt.namespace_name[0]
               ? ctx->profile.mgmt.namespace_name
@@ -2419,6 +2661,7 @@ static int setup_mgmt_veth(struct loader_ctx *ctx)
         RS_LOG_ERROR("Failed to create veth pair %s <-> %s", veth_host, veth_ns);
         return -1;
     }
+    ctx->mgmt_veth_created = 1;
 
     snprintf(cmd, sizeof(cmd), "ip link set %s netns %s", veth_ns, ns_name);
     if (system(cmd) != 0) {
@@ -2664,6 +2907,245 @@ static int prepare_interface(const char *ifname)
     return 0;
 }
 
+static int ensure_dir_recursive(const char *path, mode_t mode)
+{
+    char tmp[256];
+    size_t len;
+
+    if (!path || path[0] == '\0')
+        return -1;
+
+    len = strlen(path);
+    if (len >= sizeof(tmp))
+        return -1;
+
+    memcpy(tmp, path, len + 1);
+    if (len > 1 && tmp[len - 1] == '/')
+        tmp[len - 1] = '\0';
+
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, mode) && errno != EEXIST)
+                return -1;
+            *p = '/';
+        }
+    }
+
+    if (mkdir(tmp, mode) && errno != EEXIST)
+        return -1;
+
+    struct stat st;
+    if (stat(tmp, &st) != 0 || !S_ISDIR(st.st_mode))
+        return -1;
+
+    return 0;
+}
+
+static void json_write_escaped(FILE *fp, const char *s)
+{
+    fputc('"', fp);
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+            switch (*p) {
+            case '"':  fputs("\\\"", fp); break;
+            case '\\': fputs("\\\\", fp); break;
+            case '\b': fputs("\\b", fp);  break;
+            case '\f': fputs("\\f", fp);  break;
+            case '\n': fputs("\\n", fp);  break;
+            case '\r': fputs("\\r", fp);  break;
+            case '\t': fputs("\\t", fp);  break;
+            default:
+                if (*p < 0x20)
+                    fprintf(fp, "\\u%04x", *p);
+                else
+                    fputc(*p, fp);
+                break;
+            }
+        }
+    }
+    fputc('"', fp);
+}
+
+static const char *query_xdp_mode(__u32 ifindex)
+{
+    struct bpf_xdp_query_opts qopts = { .sz = sizeof(qopts) };
+
+    if (bpf_xdp_query(ifindex, 0, &qopts) != 0)
+        return "unknown";
+
+    return qopts.skb_prog_id > 0 ? "generic" : "native";
+}
+
+static __u32 get_prog_id_by_fd(int prog_fd)
+{
+    struct bpf_prog_info info = {};
+    __u32 info_len = sizeof(info);
+
+    if (prog_fd < 0)
+        return 0;
+
+    if (bpf_prog_get_info_by_fd(prog_fd, &info, &info_len) < 0)
+        return 0;
+
+    return info.id;
+}
+
+static int write_pipeline_manifest(const struct loader_ctx *ctx)
+{
+    const char *iface_modes[MAX_INTERFACES];
+    const char *ingress_xdp_mode = "unknown";
+    int has_native = 0, has_generic = 0;
+    char tmp_path[256];
+    int fd;
+    FILE *fp;
+    int first;
+
+    if (ensure_dir_recursive(PIPELINE_MANIFEST_DIR, 0755) < 0) {
+        RS_LOG_WARN("Failed to create manifest directory %s: %s",
+                    PIPELINE_MANIFEST_DIR, strerror(errno));
+        return -1;
+    }
+
+    for (int i = 0; i < ctx->num_interfaces; i++) {
+        iface_modes[i] = query_xdp_mode(ctx->interfaces[i]);
+        if (strcmp(iface_modes[i], "generic") == 0)
+            has_generic = 1;
+        else if (strcmp(iface_modes[i], "native") == 0)
+            has_native = 1;
+    }
+    if (has_generic)
+        ingress_xdp_mode = "generic";
+    else if (has_native)
+        ingress_xdp_mode = "native";
+
+    snprintf(tmp_path, sizeof(tmp_path), "%s/.pipeline_manifest.json.XXXXXX",
+             PIPELINE_MANIFEST_DIR);
+    fd = mkstemp(tmp_path);
+    if (fd < 0) {
+        RS_LOG_WARN("Failed to create temp manifest file in %s: %s",
+                    PIPELINE_MANIFEST_DIR, strerror(errno));
+        return -1;
+    }
+
+    if (fchmod(fd, 0644) < 0)
+        RS_LOG_WARN("Failed to chmod temp manifest file: %s", strerror(errno));
+
+    fp = fdopen(fd, "w");
+    if (!fp) {
+        RS_LOG_WARN("Failed to fdopen temp manifest file: %s", strerror(errno));
+        close(fd);
+        unlink(tmp_path);
+        return -1;
+    }
+
+    fprintf(fp, "{\n");
+    fprintf(fp, "  \"schema_version\": 1,\n");
+    fprintf(fp, "  \"generated_at\": \"%lld\",\n", (long long)time(NULL));
+
+    fprintf(fp, "  \"ingress\": [");
+    first = 1;
+    for (int i = 0; i < ctx->num_modules; i++) {
+        const struct loaded_module *mod = &ctx->modules[i];
+        __u32 prog_id;
+
+        if (!mod->obj || mod->prog_fd < 0 || mod->prog_array_slot < 0)
+            continue;
+        if (mod->desc.hook != RS_HOOK_XDP_INGRESS)
+            continue;
+
+        prog_id = get_prog_id_by_fd(mod->prog_fd);
+        fprintf(fp, "%s\n    { \"slot\": %u, \"name\": ",
+                first ? "" : ",", (__u32)mod->prog_array_slot);
+        json_write_escaped(fp, mod->name);
+        fprintf(fp, ", \"stage\": %u, \"prog_id\": %u, \"xdp_mode\": ",
+                (__u32)mod->stage, prog_id);
+        json_write_escaped(fp, ingress_xdp_mode);
+        fprintf(fp, " }");
+        first = 0;
+    }
+    fprintf(fp, "%s],\n", first ? "" : "\n  ");
+
+    fprintf(fp, "  \"egress\": [");
+    first = 1;
+    for (int i = 0; i < ctx->num_modules; i++) {
+        const struct loaded_module *mod = &ctx->modules[i];
+        __u32 prog_id;
+
+        if (!mod->obj || mod->prog_fd < 0 || mod->prog_array_slot < 0)
+            continue;
+        if (mod->desc.hook != RS_HOOK_XDP_EGRESS)
+            continue;
+
+        prog_id = get_prog_id_by_fd(mod->prog_fd);
+        fprintf(fp, "%s\n    { \"slot\": %u, \"name\": ",
+                first ? "" : ",", (__u32)mod->prog_array_slot);
+        json_write_escaped(fp, mod->name);
+        fprintf(fp, ", \"stage\": %u, \"prog_id\": %u }",
+                (__u32)mod->stage, prog_id);
+        first = 0;
+    }
+    fprintf(fp, "%s],\n", first ? "" : "\n  ");
+
+    fprintf(fp, "  \"interfaces\": [");
+    first = 1;
+    for (int i = 0; i < ctx->num_interfaces; i++) {
+        __u32 ifindex = ctx->interfaces[i];
+        char ifname[IF_NAMESIZE];
+
+        if (!if_indextoname(ifindex, ifname))
+            snprintf(ifname, sizeof(ifname), "if%u", ifindex);
+
+        fprintf(fp, "%s\n    { \"ifindex\": %u, \"name\": ",
+                first ? "" : ",", ifindex);
+        json_write_escaped(fp, ifname);
+        fprintf(fp, ", \"xdp_mode\": ");
+        json_write_escaped(fp, iface_modes[i]);
+        fprintf(fp, " }");
+        first = 0;
+    }
+    fprintf(fp, "%s]\n", first ? "" : "\n  ");
+    fprintf(fp, "}\n");
+
+    if (ferror(fp) || fflush(fp) != 0) {
+        RS_LOG_WARN("Failed writing temp manifest file %s: %s",
+                    tmp_path, strerror(errno));
+        fclose(fp);
+        unlink(tmp_path);
+        return -1;
+    }
+
+    (void)fsync(fileno(fp));
+
+    if (fclose(fp) != 0) {
+        RS_LOG_WARN("Failed closing temp manifest file %s: %s",
+                    tmp_path, strerror(errno));
+        unlink(tmp_path);
+        return -1;
+    }
+
+    if (rename(tmp_path, PIPELINE_MANIFEST_PATH) < 0) {
+        RS_LOG_WARN("Failed to atomically rename %s -> %s: %s",
+                    tmp_path, PIPELINE_MANIFEST_PATH, strerror(errno));
+        unlink(tmp_path);
+        return -1;
+    }
+
+    printf("  Pipeline manifest: /run/rswitch/pipeline_manifest.json\n");
+    fflush(stdout);
+    return 0;
+}
+
+static void remove_pipeline_manifest(void)
+{
+    if (unlink(PIPELINE_MANIFEST_PATH) == 0) {
+        printf("  Removed pipeline manifest: %s\n", PIPELINE_MANIFEST_PATH);
+    } else if (errno != ENOENT) {
+        RS_LOG_WARN("Failed to remove %s: %s",
+                    PIPELINE_MANIFEST_PATH, strerror(errno));
+    }
+}
+
 static int attach_xdp(struct loader_ctx *ctx)
 {
     int i, err;
@@ -2687,7 +3169,13 @@ static int attach_xdp(struct loader_ctx *ctx)
             return -1;
         }
         
-        printf("  Attached to %s (ifindex=%u)\n", ifname, ifindex);
+        struct bpf_xdp_query_opts qopts = { .sz = sizeof(qopts) };
+        if (bpf_xdp_query(ifindex, 0, &qopts) == 0) {
+            printf("  Attached to %s (ifindex=%u, %s mode)\n", ifname, ifindex,
+                   qopts.skb_prog_id > 0 ? "generic/SKB" : "native");
+        } else {
+            printf("  Attached to %s (ifindex=%u)\n", ifname, ifindex);
+        }
     }
     
     return 0;
@@ -2910,63 +3398,77 @@ static void close_map_fds(struct loader_ctx *ctx)
     }
 }
 
-/* Unpin all maps from BPF filesystem */
-static void unpin_maps(void)
+static int is_rswitch_managed_pin_name(const char *name)
+{
+    return strncmp(name, "rs_", 3) == 0 ||
+           strncmp(name, "acl_", 4) == 0 ||
+           strncmp(name, "afxdp_", 6) == 0 ||
+           strncmp(name, "qos_", 4) == 0 ||
+           strncmp(name, "voq_", 4) == 0 ||
+           strncmp(name, "voqd_", 5) == 0 ||
+           strncmp(name, "arp_", 4) == 0 ||
+           strncmp(name, "route_", 6) == 0 ||
+           strncmp(name, "mirror_", 7) == 0 ||
+           strncmp(name, "iface_", 6) == 0 ||
+           strncmp(name, "egress_", 7) == 0 ||
+           strncmp(name, "ingress_", 8) == 0 ||
+           strncmp(name, "veth_egress_", 12) == 0 ||
+           strcmp(name, "xsks_map") == 0 ||
+           strcmp(name, "qdepth_map") == 0;
+}
+
+static void unpin_maps_in_dir(const char *dir_path, int *unpinned, int *failed)
 {
     DIR *dir;
     struct dirent *entry;
     char path[512];
-    int unpinned = 0, failed = 0;
-    
-    printf("\nUnpinning maps from BPF filesystem (/sys/fs/bpf/):\n");
-    
-    dir = opendir("/sys/fs/bpf");
+
+    dir = opendir(dir_path);
     if (!dir) {
-        RS_LOG_WARN("Failed to open /sys/fs/bpf: %s", strerror(errno));
+        if (errno != ENOENT)
+            RS_LOG_WARN("Failed to open %s: %s", dir_path, strerror(errno));
         return;
     }
-    
+
     while ((entry = readdir(dir)) != NULL) {
-        /* Skip . and .. */
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
             continue;
-        
-        /* Only unpin rSwitch-related maps (rs_*, acl_*, afxdp_*, qos_*, voq_*, voqd_*, 
-         * arp_*, route_*, mirror_*, iface_*, egress_*, ingress_*, xsks_map, qdepth_map) */
-        if (strncmp(entry->d_name, "rs_", 3) != 0 && 
-            strncmp(entry->d_name, "acl_", 4) != 0 &&
-            strncmp(entry->d_name, "afxdp_", 6) != 0 &&
-            strncmp(entry->d_name, "qos_", 4) != 0 &&
-            strncmp(entry->d_name, "voq_", 4) != 0 &&
-            strncmp(entry->d_name, "voqd_", 5) != 0 &&
-            strncmp(entry->d_name, "arp_", 4) != 0 &&
-            strncmp(entry->d_name, "route_", 6) != 0 &&
-            strncmp(entry->d_name, "mirror_", 7) != 0 &&
-            strncmp(entry->d_name, "iface_", 6) != 0 &&
-            strncmp(entry->d_name, "egress_", 7) != 0 &&
-            strncmp(entry->d_name, "ingress_", 8) != 0 &&
-            strcmp(entry->d_name, "xsks_map") != 0 &&
-            strcmp(entry->d_name, "qdepth_map") != 0)
+
+        if (!is_rswitch_managed_pin_name(entry->d_name))
             continue;
-        
-        snprintf(path, sizeof(path), "/sys/fs/bpf/%s", entry->d_name);
-        
-        /* Check if it's a file (pinned map/prog) */
+
+        snprintf(path, sizeof(path), "%s/%s", dir_path, entry->d_name);
+
         struct stat st;
         if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
             if (unlink(path) < 0) {
-                RS_LOG_WARN("Failed to unpin %s: %s",
-                            entry->d_name, strerror(errno));
-                failed++;
+                RS_LOG_WARN("Failed to unpin %s: %s", path, strerror(errno));
+                (*failed)++;
             } else {
-                printf("  Unpinned %s\n", entry->d_name);
-                unpinned++;
+                printf("  Unpinned %s\n", path);
+                (*unpinned)++;
             }
         }
     }
-    
+
     closedir(dir);
-    
+}
+
+/* Unpin all maps from BPF filesystem */
+static void unpin_maps(const struct loader_ctx *ctx)
+{
+    int unpinned = 0, failed = 0;
+
+    printf("\nUnpinning maps from BPF filesystem (/sys/fs/bpf/):\n");
+    unpin_maps_in_dir(BPF_PIN_PATH, &unpinned, &failed);
+
+    if (ctx && ctx->pin_namespace[0] != '\0') {
+        char ns_dir[256];
+        snprintf(ns_dir, sizeof(ns_dir), "%s/%s", BPF_PIN_PATH, ctx->pin_namespace);
+        unpin_maps_in_dir(ns_dir, &unpinned, &failed);
+        rmdir(ns_dir);
+    }
+
     printf("  Total: %d unpinned, %d failed\n", unpinned, failed);
 }
 
@@ -3010,8 +3512,7 @@ static void cleanup(struct loader_ctx *ctx)
         ctx->voqd_enabled = 0;
     }
     
-    if (ctx->use_profile && ctx->profile.mgmt.enabled &&
-        ctx->profile.mgmt.use_namespace) {
+    if (ctx->mgmt_veth_created) {
         const char *ns = ctx->profile.mgmt.namespace_name[0]
                          ? ctx->profile.mgmt.namespace_name
                          : "rswitch-mgmt";
@@ -3024,6 +3525,7 @@ static void cleanup(struct loader_ctx *ctx)
         system("ip link del mgmt-br 2>/dev/null || true");
         snprintf(cmd, sizeof(cmd), "ip netns del %s 2>/dev/null || true", ns);
         system(cmd);
+        ctx->mgmt_veth_created = 0;
         printf("  Management veth + namespace removed\n");
     }
     
@@ -3048,6 +3550,8 @@ static void cleanup(struct loader_ctx *ctx)
     /* Step 2: Detach XDP programs from all interfaces
      * IMPORTANT: Do this while maps are still valid, so XDP programs can clean up */
     detach_xdp(ctx);
+    rs_aux_hooks_teardown(&ctx->aux_hooks);
+    remove_pipeline_manifest();
     
     /* Step 3: Brief delay to ensure XDP fully detached before closing maps */
     usleep(50000);  /* 50ms */
@@ -3085,7 +3589,7 @@ static void cleanup(struct loader_ctx *ctx)
     }
     
     /* Step 5: Unpin maps from BPF filesystem */
-    unpin_maps();
+    unpin_maps(ctx);
     
     /* Step 6: Free profile */
     if (ctx->use_profile) {
@@ -3131,11 +3635,12 @@ static void usage(const char *prog)
     fprintf(stderr, 
         "Usage: %s [OPTIONS]\n"
         "Options:\n"
-        "  -i, --ifaces <list>    Comma-separated interface list (names or indices)\n"
-        "  -m, --mode <mode>      Operating mode: dumb, l2, l3, firewall (default: dumb)\n"
-        "  -p, --profile <path>   Load YAML profile (overrides --mode)\n"
-        "  -v, --verbose          Verbose output\n"
-        "  -h, --help             Show this help\n"
+        "  -i, --ifaces <list>      Comma-separated interface list (names or indices)\n"
+        "  -m, --mode <mode>        Operating mode: dumb, l2, l3, firewall (default: dumb)\n"
+        "  -p, --profile <path>     Load YAML profile (overrides --mode)\n"
+        "  --pin-namespace <ns>     Pin non-rs_* module maps under /sys/fs/bpf/<ns>/ (overrides profile)\n"
+        "  -v, --verbose            Verbose output\n"
+        "  -h, --help               Show this help\n"
         "\n"
         "Examples:\n"
         "  %s -i eth0,eth1,eth2 -m l2 -v\n"
@@ -3185,14 +3690,20 @@ int main(int argc, char **argv)
     ctx.veth_out_ifindex = 0;
     ctx.veth_egress_enabled = 0;
     ctx.mgmt_ifindex = 0;
+    ctx.mgmt_veth_created = 0;
     
     /* Default XDP flags */
     ctx.xdp_flags = DEFAULT_XDP_FLAGS;
     
+    enum {
+        OPT_PIN_NAMESPACE = 256,
+    };
+
     static struct option long_options[] = {
         {"ifaces", required_argument, 0, 'i'},
         {"mode", required_argument, 0, 'm'},
         {"profile", required_argument, 0, 'p'},
+        {"pin-namespace", required_argument, 0, OPT_PIN_NAMESPACE},
         {"verbose", no_argument, 0, 'v'},
         {"help", no_argument, 0, 'h'},
         {0, 0, 0, 0}
@@ -3210,6 +3721,14 @@ int main(int argc, char **argv)
         case 'p':
             strncpy(ctx.profile_path, optarg, sizeof(ctx.profile_path) - 1);
             ctx.use_profile = 1;
+            break;
+        case OPT_PIN_NAMESPACE:
+            if (profile_validate_pin_namespace(optarg) < 0) {
+                RS_LOG_ERROR("Invalid --pin-namespace '%s' (allowed: [A-Za-z0-9_-], non-empty)",
+                             optarg);
+                return 1;
+            }
+            snprintf(ctx.pin_namespace, sizeof(ctx.pin_namespace), "%s", optarg);
             break;
         case 'v':
             ctx.verbose = 1;
@@ -3261,6 +3780,12 @@ int main(int argc, char **argv)
         }
     }
     
+    if (ctx.pin_namespace[0] == '\0' && ctx.use_profile &&
+        ctx.profile.settings.map_pin_namespace[0] != '\0') {
+        snprintf(ctx.pin_namespace, sizeof(ctx.pin_namespace), "%s",
+                 ctx.profile.settings.map_pin_namespace);
+    }
+
     /* Parse interfaces */
     if (!iface_list) {
         RS_LOG_ERROR("-i/--ifaces required");
@@ -3282,6 +3807,10 @@ int main(int argc, char **argv)
         printf("Mode: %s (legacy - all modules)\n", ctx.mode);
     }
     printf("Interfaces: %d\n", ctx.num_interfaces);
+    if (ctx.pin_namespace[0] != '\0') {
+        printf("Map pin namespace: %s (%s/%s/)\n",
+               ctx.pin_namespace, BPF_PIN_PATH, ctx.pin_namespace);
+    }
     printf("\n");
     
     /* Setup signal handlers for graceful shutdown */
@@ -3318,6 +3847,8 @@ int main(int argc, char **argv)
         cleanup(&ctx);
         return 1;
     }
+
+    publish_abi_meta(&ctx);
     
     /* Get map FDs */
     get_pinned_maps(&ctx);
@@ -3383,10 +3914,15 @@ int main(int argc, char **argv)
     /* Populate devmaps with queue isolation */
     populate_devmaps(&ctx);
     
-    /* Setup veth egress path if VOQd is enabled */
-    if (ctx.use_profile && ctx.profile.voqd.enabled) {
-        ctx.veth_egress_enabled = 1;
-        setup_veth_egress(&ctx);
+    /* Setup veth egress path only when VOQ + veth_egress + afxdp_redirect are enabled */
+    {
+        const char *veth_skip_reason = NULL;
+        if (should_enable_veth_egress(&ctx, &veth_skip_reason)) {
+            ctx.veth_egress_enabled = 1;
+            setup_veth_egress(&ctx);
+        } else {
+            printf("  Skipping veth_voq_* (%s)\n", veth_skip_reason);
+        }
     }
     
     /* Attach XDP */
@@ -3394,11 +3930,21 @@ int main(int argc, char **argv)
         cleanup(&ctx);
         return 1;
     }
+
+    if (write_pipeline_manifest(&ctx) < 0) {
+        RS_LOG_WARN("Failed to write pipeline manifest to %s", PIPELINE_MANIFEST_PATH);
+    }
+
+    if (ctx.use_profile && ctx.profile.aux_hook_count > 0) {
+        rs_aux_hooks_apply(&ctx.profile, g_build_root, g_build_dir, &ctx.aux_hooks);
+    }
     
     /* Setup management veth in XDP pipeline (if profile enables it) */
     if (setup_mgmt_veth(&ctx) < 0) {
         RS_LOG_WARN("Management veth setup failed, continuing without management plane");
     }
+
+    log_virtual_interface_summary(&ctx);
     
     /* Start VOQd if configured in profile */
     if (ctx.use_profile && ctx.profile.voqd.enabled) {
@@ -3415,6 +3961,7 @@ int main(int argc, char **argv)
         printf("VOQd enabled (PID: %d)\n", ctx.voqd_pid);
     }
     printf("\n");
+    fflush(stdout);
     
     /* Main loop - use shorter sleep for faster shutdown response */
     int loop_count = 0;
