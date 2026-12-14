@@ -16,21 +16,63 @@ rSwitch uses a two-component ABI version: **`MAJOR.MINOR`** (encoded as `(MAJOR 
 | **MAJOR** | Breaking changes: struct layout, removed fields, semantic changes | Loader **rejects** modules built against older major versions |
 | **MINOR** | Additive changes: new flags, new error codes, new reserved-field usage | Loader **accepts** modules built against same major + older minor |
 
-### Loader Enforcement
+### Loader Enforcement & Explicit Negotiation
 
-The loader (`rswitch_loader`), registry, and hot-reload daemon all enforce ABI compatibility:
+The loader (`rswitch_loader`), registry, and hot-reload daemon all enforce ABI compatibility at module discovery / load time by reading `struct rs_module_desc.abi_version` from each module's `.rodata.mod` ELF section:
 
 ```
 Module ABI    Platform ABI    Result
 ─────────────────────────────────────
-1.x           2.x             REJECTED  (major mismatch)
-2.0           2.1             ACCEPTED  (older minor OK)
-2.1           2.0             REJECTED  (newer minor than platform)
+1.x           2.x             REJECTED  (major mismatch; loader refuses to proceed)
+2.0           2.1             ACCEPTED  (older minor OK; debug note logged)
+2.1           2.0             REJECTED  (module requires newer minor; loader refuses to proceed)
 2.1           2.1             ACCEPTED  (exact match)
-3.0           2.x             REJECTED  (major mismatch)
+3.0           2.x             REJECTED  (major mismatch; loader refuses to proceed)
 ```
 
 **Rule**: A module loads only when `mod_major == plat_major && mod_minor <= plat_minor`.
+
+- **Major mismatch (`mod_major != plat_major`)**: Rejected with an `ERROR` log (`ABI REJECT: module <path> requires ABI <x.y>, platform is <a.b>; rebuild (major mismatch)`) and the loader refuses to proceed for any module referenced by the active profile (or any discovered module in profile-less mode). Legacy ABI v1.0 objects that stored the raw integer `1` are decoded as `1.0` and rejected on 2.x platforms.
+- **Newer minor (`mod_minor > plat_minor`)**: Rejected with an `ERROR` log (`ABI REJECT: module <path> requires ABI <x.y>, platform is <x.z>; rebuild`) and the loader refuses to proceed.
+- **Older or equal minor (`mod_minor <= plat_minor`)**: Accepted. When `mod_minor < plat_minor`, the loader logs a `DEBUG` compatibility note (`ABI accept: module <path> ABI <x.y> (older minor, compatible with platform <x.z>)`).
+
+### Runtime ABI & Capability Discovery (`rs_meta`)
+
+To let external tools, control-plane daemons, and downstream integrations probe the running platform's ABI version and implemented capabilities without linking internal headers, the dispatcher core object (`bpf/core/dispatcher.bpf.c`) defines a single-entry pinned array map **`rs_meta`**:
+
+- **Pin path**: `/sys/fs/bpf/rs_meta` (automatically unpinned on loader shutdown)
+- **Map type**: `BPF_MAP_TYPE_ARRAY`, `key = __u32 (0)`, `value = struct rs_abi_meta`, `max_entries = 1`, `LIBBPF_PIN_BY_NAME`
+- **Ownership**: Defined exclusively in `bpf/core/dispatcher.bpf.c` (never in shared `map_defs.h` / `rswitch_maps.h`), so module objects do not duplicate the map. Populated by `rswitch_loader` immediately after the dispatcher object loads.
+
+```c
+/* Defined in sdk/include/rswitch_abi.h (frozen at 48 bytes for ABI v2.x) */
+struct rs_abi_meta {
+    __u32 abi_major;        /* RS_ABI_VERSION_MAJOR (e.g. 2) */
+    __u32 abi_minor;        /* RS_ABI_VERSION_MINOR (e.g. 1) */
+    __u32 capabilities;     /* Bitmask of RS_CAP_* bits */
+    __u32 reserved;         /* Written as 0; readers must ignore */
+    char  version[32];      /* NUL-terminated string (e.g. "rswitch 2.1") */
+};
+```
+
+#### Capability Bits (`RS_CAP_*`)
+
+Capability bits are append-only within a major ABI version; assigned bits never change meaning and new bits require a minor bump:
+
+| Bit | Constant | Mask | Feature |
+|-----|----------|------|---------|
+| 0 | `RS_CAP_USER_STAGE_RANGE` | `0x01` (`1u << 0`) | User ingress (`200–299`) and egress (`400–499`) stage ranges |
+| 1 | `RS_CAP_PIPELINE_MANIFEST` | `0x02` (`1u << 1`) | Loader writes `/run/rswitch/pipeline_manifest.json` |
+| 2 | `RS_CAP_MAP_PIN_NAMESPACE` | `0x04` (`1u << 2`) | `--pin-namespace` / `settings.map_pin_namespace` map isolation |
+| 3 | `RS_CAP_AUX_XDP_HOOKS` | `0x08` (`1u << 3`) | Profile `aux_xdp_hooks` auxiliary XDP attachments |
+| 4 | `RS_CAP_OBS_OPT_OUT` | `0x10` (`1u << 4`) | Build-time `RS_NO_OBS_MAPS` observability opt-out |
+| 5 | `RS_CAP_FAILCLOSED_TAILCALL` | `0x20` (`1u << 5`) | Fail-closed `RS_TAIL_CALL_NEXT_OR_DROP` / `RS_TAIL_CALL_EGRESS_OR_DROP` macros |
+
+On ABI v2.1, `RS_CAPS_IMPLEMENTED` sets bits 0–5 (`0x3f`). Inspect at runtime with:
+
+```bash
+sudo bpftool map dump pinned /sys/fs/bpf/rs_meta
+```
 
 ---
 
@@ -46,6 +88,7 @@ Every public API element is annotated with one of three stability tiers:
 - `struct rs_ctx` layout and field semantics
 - `struct rs_layers` layout and field semantics
 - `struct rs_module_desc` layout
+- `struct rs_abi_meta` layout and `RS_CAP_*` capability bit definitions (`/sys/fs/bpf/rs_meta`)
 - `RS_DECLARE_MODULE()` macro signature
 - `RS_DEPENDS_ON()` macro signature
 - `RS_GET_CTX()`, `RS_TAIL_CALL_NEXT()`, `RS_TAIL_CALL_EGRESS()`, `RS_EMIT_EVENT()`
@@ -110,33 +153,23 @@ The `rs_ctx.reserved[16]` field provides 64 bytes (indexes 0-15, each `__u32` = 
 
 ### Allocation Rules
 
-1. New fields are allocated from **index 0 upward** (byte offset 0 upward)
-2. Each allocation requires a **minor version bump**
-3. Allocations are **permanent** within a major version — once assigned, a byte range is never repurposed
-4. Downstream modules **MUST NOT** write to reserved bytes — only the rSwitch core may define their semantics
+1. `reserved[0..11]` (bytes 0–47, 48 bytes) is partitioned as **USER / downstream scratch** (`RS_CTX_USER_SCRATCH_WORDS = 12`). Downstream projects may use this region freely without conflicting with rSwitch core.
+2. `reserved[12..15]` (bytes 48–63, 16 bytes) is partitioned as **CORE** (`RS_CTX_RESERVED_CORE_BASE = 12`), reserved for rSwitch core observability and pipeline metadata.
+3. Each new core allocation requires a **minor version bump**.
+4. Allocations are **permanent** within a major version — once assigned, a byte range is never repurposed.
+5. Downstream modules **MUST NOT** write to CORE reserved bytes (`reserved[12..15]`, bytes 48–63).
 
-### Current Allocations (ABI v2.0)
+### Current Allocations (ABI v2.1)
 
-| Index | Byte Range | Field Name | Added In | Purpose | Status |
-|-------|------------|------------|----------|---------|--------|
-| 0 | 0-3 | — | — | Unallocated | Available |
-| 1 | 4-7 | — | — | Unallocated | Available |
-| 2 | 8-11 | — | — | Unallocated | Available |
-| 3 | 12-15 | — | — | Unallocated | Available |
-| 4 | 16-19 | — | — | Unallocated | Available |
-| 5 | 20-23 | — | — | Unallocated | Available |
-| 6 | 24-27 | — | — | Unallocated | Available |
-| 7 | 28-31 | — | — | Unallocated | Available |
-| 8 | 32-35 | — | — | Unallocated | Available |
-| 9 | 36-39 | — | — | Unallocated | Available |
-| 10 | 40-43 | — | — | Unallocated | Available |
-| 11 | 44-47 | — | — | Unallocated | Available |
-| 12 | 48-51 | — | — | Unallocated | Available |
-| 13 | 52-55 | — | — | Unallocated | Available |
-| 14 | 56-59 | — | — | Unallocated | Available |
-| 15 | 60-63 | — | — | Unallocated | Available |
+| Index | Byte Range | Owner | Field Name | Added In | Purpose | Status |
+|-------|------------|-------|------------|----------|---------|--------|
+| 0–11 | 0–47 | USER | — | 2.1 | Downstream / user scratch space (e.g., `jz_sniff_rn` uses bytes 0–7) | User Scratch |
+| 12 | 48–51 | CORE | `RS_CTX_PIPELINE_ID` | 2.1 | Current pipeline ID | Allocated |
+| 13 | 52–55 | CORE | `RS_CTX_PROFILE_ID` | 2.1 | Active profile ID | Allocated |
+| 14 | 56–59 | CORE | `RS_CTX_OBS_BURST_USED` | 2.1 | L1 observability per-packet burst counter | Allocated |
+| 15 | 60–63 | CORE | `RS_CTX_OBS_FLOW_HASH` | 2.1 | Flow hash for deterministic observability sampling | Allocated |
 
-> **ABI v2.0 baseline**: All 64 bytes are unallocated. The first allocation will occur in ABI v2.1.
+> **ABI v2.1 migration note for downstreams**: Core observability slots were moved to `reserved[12..15]` (bytes 48–63) so downstream projects using low reserved offsets (such as `jz_sniff_rn` on bytes 0–7) remain compatible with no migration required. Struct `rs_ctx` size and all field offsets are unchanged.
 
 ### Allocation Process
 
@@ -204,6 +237,7 @@ ABI 3.0  — RS_FLAG_FOO removed, RS_FLAG_BAR is now the only option
 
 | Version | Date | Changes |
 |---------|------|---------|
+| **2.1** | 2026-04 | Partitioned `rs_ctx.reserved[16]`: `reserved[0..11]` (bytes 0–47) for USER/downstream scratch, `reserved[12..15]` (bytes 48–63) for CORE observability (`RS_CTX_PIPELINE_ID`, `RS_CTX_PROFILE_ID`, `RS_CTX_OBS_BURST_USED`, `RS_CTX_OBS_FLOW_HASH`); added `RS_DROP_UNHANDLED = 101`; added compile-time `rs_ctx` layout assertions; added runtime ABI/capability discovery map `rs_meta` (`/sys/fs/bpf/rs_meta`, `struct rs_abi_meta`, `RS_CAP_*` bits) and explicit load-time ABI version negotiation in `rswitch_loader` |
 | **2.0** | 2026-03 | `rs_ctx.reserved` expanded 16→64 bytes; `RS_FLAG_MAY_REDIRECT` added; user stage ranges (200-299, 400-499); user event range (0x1000-0x7FFF); major bump from 1.0 |
 | **1.0** | 2025-12 | Initial ABI: `rs_ctx` with 16-byte reserved area, 6 capability flags, core stage ranges only |
 

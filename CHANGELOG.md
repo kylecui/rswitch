@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Standalone libbpf loading guide in SDK Quick Start — documents `__RSWITCH_MAPS_H` escape hatch for projects using custom loaders instead of `rs_loader`
+- ABI v2.1 (`RS_ABI_VERSION_MINOR` 0 → 1): partitioned `rs_ctx.reserved[16]` into USER scratch (`reserved[0..11]`, bytes 0–47, preserving downstream compatibility) and CORE observability (`reserved[12..15]`, bytes 48–63: `RS_CTX_PIPELINE_ID`, `RS_CTX_PROFILE_ID`, `RS_CTX_OBS_BURST_USED`, `RS_CTX_OBS_FLOW_HASH`); added `RS_DROP_UNHANDLED = 101` to the authoritative `enum rs_drop_reason` and compile-time `rs_ctx` layout assertions; added runtime ABI/capability discovery map `rs_meta` (`/sys/fs/bpf/rs_meta`, `struct rs_abi_meta`, `RS_CAP_*` capability bits, defined only in `dispatcher.bpf.c`) and explicit load-time ABI version negotiation in `rswitch_loader` (hard reject on major mismatch or newer minor, older minor accepted with debug log)
 
 ### Fixed
 - `sdk/include/rswitch_bpf.h`: broken relative include `../core/map_defs.h` → `map_defs.h` (fixes downstream vendored SDK builds)

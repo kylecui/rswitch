@@ -37,8 +37,8 @@
 #define RS_VLAN_MODE_TRUNK   2
 #define RS_VLAN_MODE_HYBRID  3
 
-/* Drop reasons (from uapi.h) */
-#define RS_DROP_VLAN_FILTER  3
+/* Drop reasons (must equal RS_DROP_VLAN_FILTER in sdk/include/rswitch_abi.h) */
+#define RS_DROP_VLAN_FILTER  16
 
 /* Error codes (from uapi.h) */
 #define RS_ERROR_INVALID_VLAN 3

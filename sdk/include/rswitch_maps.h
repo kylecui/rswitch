@@ -292,6 +292,7 @@ struct {
 #define BPF_F_NO_PREALLOC (1U << 0)
 #endif
 
+#ifndef RS_NO_OBS_MAPS
 /* Observability config (single entry, mmap-able for fast userspace read) */
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -341,6 +342,7 @@ struct {
     __uint(map_flags, BPF_F_NO_PREALLOC);
     __uint(pinning, LIBBPF_PIN_BY_NAME);
 } rs_stage_hit_map SEC(".maps");
+#endif /* !RS_NO_OBS_MAPS */
 
 /* ── Map helper functions ──────────────────────────────────────── */
 

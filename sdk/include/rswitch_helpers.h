@@ -23,6 +23,7 @@
 #include <bpf/bpf_core_read.h>
 
 #include "rswitch_abi.h"
+#include "rswitch_obs.h"
 
 /* ── Protocol constants (not in vmlinux.h) ─────────────────────── */
 
@@ -245,6 +246,10 @@ get_udphdr(struct xdp_md *ctx, void *l4_offset)
  * linked against the pinned maps at load time by the rSwitch loader.
  */
 
+#if defined(RS_DEFINE_PIPELINE_MAPS) && !defined(__RSWITCH_MAPS_H)
+#include "rswitch_maps.h"   /* concrete (non-extern) pipeline map definitions */
+#endif
+
 /* Forward-declare the maps needed by pipeline macros.
  * If rswitch_maps.h is also included, these externs are harmless
  * because the actual definitions will take precedence. */
@@ -279,6 +284,7 @@ extern struct {
     __uint(pinning, LIBBPF_PIN_BY_NAME);
 } rs_event_bus SEC(".maps");
 
+#ifndef RS_NO_OBS_MAPS
 extern struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, 1);
@@ -318,6 +324,7 @@ extern struct {
     __type(value, struct rs_stage_hit_val);
     __uint(pinning, LIBBPF_PIN_BY_NAME);
 } rs_stage_hit_map SEC(".maps");
+#endif /* !RS_NO_OBS_MAPS */
 #endif /* !__RSWITCH_MAPS_H */
 
 /* Get per-CPU context (call at start of each module) */
@@ -380,10 +387,22 @@ extern struct {
 
 /* ── Observability helpers (L0) ────────────────────────────────── */
 
+#ifndef RS_THIS_STAGE_ID
+#define RS_THIS_STAGE_ID  0
+#endif
+
+#ifndef RS_THIS_MODULE_ID
+#define RS_THIS_MODULE_ID 0
+#endif
+
 static __always_inline struct rs_obs_cfg *rs_obs_get_cfg(void)
 {
+#ifndef RS_NO_OBS_MAPS
     __u32 key = 0;
     return bpf_map_lookup_elem(&rs_obs_cfg_map, &key);
+#else
+    return NULL;
+#endif
 }
 
 static __always_inline __u8 rs_obs_ilog2(__u32 val)
@@ -397,6 +416,7 @@ static __always_inline __u8 rs_obs_ilog2(__u32 val)
 static __always_inline void rs_obs_hist_record(struct rs_ctx *rctx,
                                                 __u8 metric, __u32 value)
 {
+#ifndef RS_NO_OBS_MAPS
     struct rs_hist_key hk = {
         .ifindex = rctx->ifindex,
         .pipeline_id = (__u16)RS_CTX_PIPELINE_ID(rctx),
@@ -414,6 +434,11 @@ static __always_inline void rs_obs_hist_record(struct rs_ctx *rctx,
         struct rs_hist_val init = { .count = 1 };
         bpf_map_update_elem(&rs_hist_map, &hk, &init, BPF_NOEXIST);
     }
+#else
+    (void)rctx;
+    (void)metric;
+    (void)value;
+#endif
 }
 
 #define RS_OBS_HIST_RECORD(rctx, metric, value) \
@@ -423,6 +448,7 @@ static __always_inline void rs_obs_stage_hit(struct xdp_md *ctx,
                                               struct rs_ctx *rctx,
                                               __u32 pkt_len)
 {
+#ifndef RS_NO_OBS_MAPS
     struct rs_stage_hit_key sk = {
         .pipeline_id = (__u16)RS_CTX_PIPELINE_ID(rctx),
         .profile_id = (__u16)RS_CTX_PROFILE_ID(rctx),
@@ -439,6 +465,11 @@ static __always_inline void rs_obs_stage_hit(struct xdp_md *ctx,
     }
 
     rs_obs_hist_record(rctx, RS_OBS_HIST_PKT_LEN, pkt_len);
+#else
+    (void)ctx;
+    (void)rctx;
+    (void)pkt_len;
+#endif
 }
 
 #define RS_OBS_STAGE_HIT(ctx, rctx, pkt_len) \
@@ -451,6 +482,7 @@ static __always_inline void rs_record_drop(struct xdp_md *ctx,
     rctx->drop_reason = reason;
     rctx->action = XDP_DROP;
 
+#ifndef RS_NO_OBS_MAPS
     struct rs_drop_stats_key dk = {
         .ifindex = rctx->ifindex,
         .rxq = (__u16)ctx->rx_queue_index,
@@ -487,15 +519,41 @@ static __always_inline void rs_record_drop(struct xdp_md *ctx,
         struct rs_obs_stats_val init = { .packets = 1 };
         bpf_map_update_elem(&rs_obs_stats_map, &ok, &init, BPF_NOEXIST);
     }
+#else
+    (void)ctx;
+#endif
 }
 
 #define RS_RECORD_DROP(ctx, rctx, reason) \
     rs_record_drop((ctx), (rctx), (reason))
 
+/*
+ * Fail-closed tail-call to the next ingress stage.
+ * On tail-call failure (or call-depth limit), records RS_DROP_TAILCALL_FAIL
+ * telemetry via rs_record_drop() and returns XDP_DROP.
+ */
+#define RS_TAIL_CALL_NEXT_OR_DROP(xdp_ctx_ptr, rs_ctx_ptr) do { \
+    RS_TAIL_CALL_NEXT((xdp_ctx_ptr), (rs_ctx_ptr)); \
+    rs_record_drop((xdp_ctx_ptr), (rs_ctx_ptr), RS_DROP_TAILCALL_FAIL); \
+    return XDP_DROP; \
+} while (0)
+
+/*
+ * Fail-closed tail-call to the next egress stage via rs_prog_chain.
+ * On tail-call failure (missing next slot or call-depth limit), records
+ * RS_DROP_TAILCALL_FAIL telemetry via rs_record_drop() and returns XDP_DROP.
+ */
+#define RS_TAIL_CALL_EGRESS_OR_DROP(xdp_ctx_ptr, rs_ctx_ptr) do { \
+    RS_TAIL_CALL_EGRESS((xdp_ctx_ptr), (rs_ctx_ptr)); \
+    rs_record_drop((xdp_ctx_ptr), (rs_ctx_ptr), RS_DROP_TAILCALL_FAIL); \
+    return XDP_DROP; \
+} while (0)
+
 static __always_inline void rs_obs_final_action(struct xdp_md *ctx,
                                                  struct rs_ctx *rctx,
                                                  __u32 pkt_len)
 {
+#ifndef RS_NO_OBS_MAPS
     struct rs_obs_stats_key ok = {
         .ifindex = rctx->ifindex,
         .rxq = (__u16)ctx->rx_queue_index,
@@ -517,6 +575,11 @@ static __always_inline void rs_obs_final_action(struct xdp_md *ctx,
     }
 
     rs_obs_hist_record(rctx, RS_OBS_HIST_PKT_LEN, pkt_len);
+#else
+    (void)ctx;
+    (void)rctx;
+    (void)pkt_len;
+#endif
 }
 
 #define RS_OBS_FINAL_ACTION(ctx, rctx, pkt_len) \
@@ -596,7 +659,7 @@ static __always_inline bool rs_obs_should_sample(struct rs_obs_cfg *cfg,
     if (evt->flags & (RS_OBS_F_DROP | RS_OBS_F_EXCEPTION | RS_OBS_F_REDIRECT_ERR))
         ppm = 1000000;
 
-    return (bpf_get_prng_u32() % 1000000U) < ppm;
+    return (bpf_get_prandom_u32() % 1000000U) < ppm;
 }
 
 static __always_inline void rs_obs_build_event(struct xdp_md *ctx,
@@ -628,6 +691,7 @@ static __always_inline void rs_emit_sampled_event(struct rs_ctx *rctx,
                                                    struct rs_obs_event *evt,
                                                    __u32 size)
 {
+#ifndef RS_NO_OBS_MAPS
     struct rs_obs_cfg *cfg = rs_obs_get_cfg();
     if (!cfg)
         return;
@@ -648,6 +712,11 @@ static __always_inline void rs_emit_sampled_event(struct rs_ctx *rctx,
     bpf_ringbuf_submit(buf, 0);
 
     RS_CTX_OBS_BURST_USED(rctx) += 1;
+#else
+    (void)rctx;
+    (void)evt;
+    (void)size;
+#endif
 }
 
 #define RS_EMIT_SAMPLED_EVENT(rctx, evt, size) \
