@@ -1,4 +1,4 @@
-# Module Developer Guide
+# Module Developer Guide (Superseded by docs/spec/en/03; see note at end)
 
 This guide walks you through creating a custom BPF module for the rSwitch pipeline — from initial setup to production deployment. It is aligned to the source code in `bpf/modules/` and the loader in `user/loader/rswitch_loader.c`.
 
@@ -679,3 +679,8 @@ All module source files are in `bpf/modules/`.
 - **See Also**: QinQ optional modules [QinQ_Module.md](./QinQ_Module.md)
 - [Aux_XDP_Hooks.md](./Aux_XDP_Hooks.md) - Declarative attachment of standalone, non-pipeline XDP programs
 - **Paperwork deep-dives**: `docs/paperwork/` directory
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [03 EN](../spec/en/03-ABI-AND-MODULE-INTERFACE.md) · [03 中文](../spec/zh-CN/03-ABI-AND-MODULE-INTERFACE.md) · [05 EN](../spec/en/05-MODULE-CATALOG-AND-STAGES.md) · [05 中文](../spec/zh-CN/05-MODULE-CATALOG-AND-STAGES.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

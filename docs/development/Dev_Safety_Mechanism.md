@@ -1,4 +1,4 @@
-# Dev Safety Mechanism
+# Dev Safety Mechanism (Superseded by docs/spec/en/10; see note at end)
 
 ## Overview
 
@@ -201,3 +201,8 @@ True "survive rswitch failure" requires migrating rSwitch's XDP attachment from 
 - Killswitch persists even if dispatcher is replaced
 
 **Effort**: Large. Tracked separately from this implementation.
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [10 EN](../spec/en/10-TROUBLESHOOTING-AND-KNOWN-ISSUES.md) · [10 中文](../spec/zh-CN/10-TROUBLESHOOTING-AND-KNOWN-ISSUES.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

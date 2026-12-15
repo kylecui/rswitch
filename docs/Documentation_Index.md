@@ -1,4 +1,4 @@
-# rSwitch Documentation Index
+# rSwitch Documentation Index (Superseded by docs/spec/en/05; see note at end)
 
 > **rSwitch** — A high-performance, modular XDP/eBPF network switch platform with CO-RE compatibility.
 >
@@ -190,3 +190,8 @@ sdk/docs/
 ---
 
 *Last updated: 2026-03-29*
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [05 EN](spec/en/05-MODULE-CATALOG-AND-STAGES.md) · [05 中文](spec/zh-CN/05-MODULE-CATALOG-AND-STAGES.md) · [06 EN](spec/en/06-CONFIGURATION-AND-PROFILE-SCHEMA.md) · [06 中文](spec/zh-CN/06-CONFIGURATION-AND-PROFILE-SCHEMA.md) · [README](spec/README.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](spec/SUPERSEDED_MAP.md)

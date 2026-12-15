@@ -1,4 +1,4 @@
-# Installation
+# Installation (Superseded by docs/spec/en/08; see note at end)
 
 Complete guide to building rSwitch from source.
 
@@ -291,3 +291,8 @@ rswitch/
 - [NIC Configuration](NIC_Configuration.md) — hardware-specific setup
 - [Configuration](Configuration.md) — YAML profile reference
 - [Systemd Integration](Systemd_Integration.md) — production service setup
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [08 EN](../spec/en/08-DEPLOYMENT-AND-OPERATIONS.md) · [08 中文](../spec/zh-CN/08-DEPLOYMENT-AND-OPERATIONS.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

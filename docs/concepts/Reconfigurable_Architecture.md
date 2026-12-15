@@ -1,4 +1,4 @@
-# Reconfigurable Architecture / 可重构架构
+# Reconfigurable Architecture / 可重构架构 (Superseded by docs/spec/en/01; see note at end)
 
 > **rSwitch** — A software-defined, reconfigurable network device platform built on XDP/eBPF.
 >
@@ -440,3 +440,8 @@ modules: [tunnel, route, nat, qos_classify, egress_qos, sflow]
 ---
 
 *Last updated / 最后更新: 2026-03-17*
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [01 EN](../spec/en/01-OVERALL-ARCHITECTURE.md) · [01 中文](../spec/zh-CN/01-OVERALL-ARCHITECTURE.md) · [02 EN](../spec/en/02-DATA-PLANE-XDP-PIPELINE.md) · [02 中文](../spec/zh-CN/02-DATA-PLANE-XDP-PIPELINE.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

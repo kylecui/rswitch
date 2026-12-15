@@ -1,4 +1,4 @@
-# Graceful Degradation Protocol
+# Graceful Degradation Protocol (Superseded by docs/spec/en/10; see note at end)
 
 > How rSwitch modules should behave when the pipeline is partially available
 > or running outside the full rSwitch environment.
@@ -124,3 +124,8 @@ without port configuration).
 - [Module Development Spec](../../sdk/docs/Module_Development_Spec.md)
 - [ABI Policy](ABI_POLICY.md) — versioning and compatibility guarantees
 - [SDK Quick Start](../../sdk/docs/SDK_Quick_Start.md) — getting started guide
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [10 EN](../spec/en/10-TROUBLESHOOTING-AND-KNOWN-ISSUES.md) · [10 中文](../spec/zh-CN/10-TROUBLESHOOTING-AND-KNOWN-ISSUES.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

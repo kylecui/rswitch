@@ -1,4 +1,4 @@
-# Scenario Profiles
+# Scenario Profiles (Superseded by docs/spec/en/06; see note at end)
 
 Profiles are YAML configuration files that define the rSwitch pipeline: which BPF modules load, how ports are configured, and what settings apply. They live in `etc/profiles/`.
 
@@ -199,3 +199,8 @@ voqd_config:
 - [Quick Start](Quick_Start.md) — get running in 5 minutes
 - [Configuration](../deployment/Configuration.md) — YAML configuration reference
 - [CLI Reference](CLI_Reference.md) — runtime management commands
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [06 EN](../spec/en/06-CONFIGURATION-AND-PROFILE-SCHEMA.md) · [06 中文](../spec/zh-CN/06-CONFIGURATION-AND-PROFILE-SCHEMA.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

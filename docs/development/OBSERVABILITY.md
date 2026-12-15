@@ -1,4 +1,4 @@
-# Observability in rSwitch
+# Observability in rSwitch (Superseded by docs/spec/en/07; see note at end)
 
 ## Three-Layer Model
 
@@ -314,3 +314,8 @@ struct rs_obs_event evt = {
 };
 RS_EMIT_SAMPLED_EVENT(rctx, &evt, sizeof(evt));
 ```
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [07 EN](../spec/en/07-MANAGEMENT-OBSERVABILITY-TOOLS.md) · [07 中文](../spec/zh-CN/07-MANAGEMENT-OBSERVABILITY-TOOLS.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

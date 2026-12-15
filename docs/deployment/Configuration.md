@@ -1,4 +1,4 @@
-# Configuration Reference
+# Configuration Reference (Superseded by docs/spec/en/06; see note at end)
 
 This document is the definitive reference for rSwitch YAML profile configuration. For usage-oriented guidance, see [Scenario Profiles](../usage/Scenario_Profiles.md).
 
@@ -368,3 +368,8 @@ The following features are designed but not yet implemented:
 - [VOQd Setup](VOQd_Setup.md) — VOQd deployment
 - [NIC Configuration](NIC_Configuration.md) — NIC-specific setup
 - [Installation](Installation.md) — build from source
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [06 EN](../spec/en/06-CONFIGURATION-AND-PROFILE-SCHEMA.md) · [06 中文](../spec/zh-CN/06-CONFIGURATION-AND-PROFILE-SCHEMA.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

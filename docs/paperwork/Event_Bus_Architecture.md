@@ -1,4 +1,4 @@
-# Event Bus Architecture
+# Event Bus Architecture (Superseded by docs/spec/en/07; see note at end)
 
 ## Overview
 
@@ -733,3 +733,8 @@ bpftool map dump pinned /sys/fs/bpf/rs_event_bus  # Shows current events
 
 The event bus architecture provides a comprehensive observability framework with efficient kernel-user communication, rich event types, and flexible processing capabilities. Through careful design of event structures, emission patterns, and consumption mechanisms, rSwitch enables deep system visibility while maintaining high performance and low overhead.</content>
 <parameter name="filePath">/home/kylecui/dev/rSwitch/rswitch/docs/paperwork/Event_Bus_Architecture.md
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [07 EN](../spec/en/07-MANAGEMENT-OBSERVABILITY-TOOLS.md) · [07 中文](../spec/zh-CN/07-MANAGEMENT-OBSERVABILITY-TOOLS.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

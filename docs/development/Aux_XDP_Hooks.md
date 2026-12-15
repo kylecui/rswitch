@@ -1,4 +1,4 @@
-# Auxiliary XDP Hooks (`aux_xdp_hooks`)
+# Auxiliary XDP Hooks (`aux_xdp_hooks`) (Superseded by docs/spec/en/12; see note at end)
 
 `aux_xdp_hooks` is a declarative, profile-driven mechanism in `rswitch_loader` for attaching standalone, non-pipeline XDP programs to named network interfaces (including veth peer ends).
 
@@ -82,3 +82,8 @@ aux_xdp_hooks:
     mode: native
     disable_offloads: false
 ```
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [12 EN](../spec/en/12-AUX-XDP-HOOKS-AND-EXTENSIONS.md) · [12 中文](../spec/zh-CN/12-AUX-XDP-HOOKS-AND-EXTENSIONS.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

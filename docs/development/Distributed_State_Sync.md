@@ -1,4 +1,4 @@
-# Distributed State Synchronization
+# Distributed State Synchronization (Superseded by docs/spec/en/04; see note at end)
 
 **Status**: Design Proposal (Not Implemented)  
 **Ecosystem**: 2.3  
@@ -437,3 +437,8 @@ Resolution: Keep both flows (independent connections)
 **Document Version**: 1.0  
 **Last Updated**: 2026-03-11  
 **Author**: rSwitch Development Team
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [04 EN](../spec/en/04-CONTROL-PLANE-MAPS-AND-LIFECYCLE.md) · [04 中文](../spec/zh-CN/04-CONTROL-PLANE-MAPS-AND-LIFECYCLE.md) · [12 EN](../spec/en/12-AUX-XDP-HOOKS-AND-EXTENSIONS.md) · [12 中文](../spec/zh-CN/12-AUX-XDP-HOOKS-AND-EXTENSIONS.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

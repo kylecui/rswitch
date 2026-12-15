@@ -1,4 +1,4 @@
-# Management Portal
+# Management Portal (Superseded by docs/spec/en/07; see note at end)
 
 Web-based management UI for rSwitch. Runs an embedded Mongoose HTTP server inside a network namespace, with DHCP-based IP acquisition through the XDP pipeline.
 
@@ -182,3 +182,8 @@ sudo ip netns exec rswitch-mgmt ip addr show mgmt0
 **BPF maps not readable from namespace**
 
 mgmtd reads BPF maps via pinned paths under `/sys/fs/bpf/`. These paths exist in the default mount namespace and are accessible from within the network namespace. If maps show empty, verify the loader is running and has pinned its maps.
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [07 EN](../spec/en/07-MANAGEMENT-OBSERVABILITY-TOOLS.md) · [07 中文](../spec/zh-CN/07-MANAGEMENT-OBSERVABILITY-TOOLS.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

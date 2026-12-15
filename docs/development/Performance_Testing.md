@@ -1,4 +1,4 @@
-# Performance Testing
+# Performance Testing (Superseded by docs/spec/en/09; see note at end)
 
 > **Audience**: CI maintainers and module developers who want to detect performance regressions.
 
@@ -169,3 +169,8 @@ RS_TEST(test_perf_my_module)
 ---
 
 *See also: [Contributing](Contributing.md) · [CO-RE Guide](CO-RE_Guide.md) · [CI Workflow](../../.github/workflows/ci.yml)*
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [09 EN](../spec/en/09-TESTING-AND-VERIFICATION.md) · [09 中文](../spec/zh-CN/09-TESTING-AND-VERIFICATION.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)
