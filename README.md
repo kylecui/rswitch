@@ -490,7 +490,7 @@ The following features are documented or referenced but **not yet implemented** 
 |---------|--------|----------|
 | Stateful ACL with connection tracking | Planned | [Product Backlog 2.2](docs/backlog/product-backlog.md) |
 | Ingress QoS traffic classification module | Planned | [Product Backlog 3.1](docs/backlog/product-backlog.md) |
-| QinQ as optional modules (`qinq`/`egress_qinq`) | Implementation (partial) | Push-on-ingress/TPID/translation still planned. See [QinQ Module](docs/development/QinQ_Module.md) · [Product Backlog 1.1](docs/backlog/product-backlog.md) |
+| QinQ as optional modules (`qinq`/`egress_qinq`) | Implementation (partial) | Untagged auto-provisioning/TPID/translation still planned. See [QinQ Module](docs/development/QinQ_Module.md) · [Product Backlog 1.1](docs/backlog/product-backlog.md) |
 | Per-module `config:` in YAML profiles | Planned | [Platform Backlog 1.3](docs/backlog/platform-backlog.md) |
 | Conditional `optional_modules:` loading | Planned | [Platform Backlog 1.2](docs/backlog/platform-backlog.md) |
 

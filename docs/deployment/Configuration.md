@@ -195,7 +195,7 @@ ports:
     mac_learning: true
 ```
 
-> **Current behavior**: the ingress module validates frames that arrive already double-tagged (outer `0x88A8` plus inner `0x8100`). It does **not** push an S-tag onto single-tagged frames yet. On egress the modules pop existing tags and push a C-VLAN (`0x8100`) then an S-VLAN (`0x88A8`). Per-port outer TPID, S-VLAN/C-VLAN translation, and inner PCP/DEI preservation are not implemented. The QinQ map is `rs_qinq_config_map`, and it exists only when the `qinq` module is loaded.
+> **Current behavior**: the ingress module validates frames that arrive already double-tagged (outer `0x88A8` plus inner `0x8100`) and pushes an S-VLAN (`0x88A8`, `s_vlan`, PCP copied from the customer tag) onto frames that carry a single `0x8100` C-tag, after the same C-VLAN range and membership checks. Untagged frames are dropped; they are not auto-provisioned. On egress the modules pop existing tags and push a C-VLAN (`0x8100`) then an S-VLAN (`0x88A8`). Per-port outer TPID, S-VLAN/C-VLAN translation, and inner PCP/DEI preservation are not implemented. The QinQ map is `rs_qinq_config_map`, and it exists only when the `qinq` module is loaded.
 
 ## VLANs Section
 

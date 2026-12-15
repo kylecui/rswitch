@@ -12,17 +12,19 @@
 
 **Goal**: Support service-provider VLAN stacking (S-VLAN + C-VLAN) for multi-tenant and carrier Ethernet deployments.
 
-**Current State**: Implemented as two optional modules: `qinq` (ingress, stage 21) and `egress_qinq` (egress, stage 185). The core parser already understands double-tagged frames (outer `0x88A8` plus inner `0x8100`). The ingress module validates the S-VLAN, the C-VLAN range, and C-VLAN membership; the egress module pops existing tags and pushes a C-VLAN then S-VLAN stack. Ports are configured with `vlan_mode: qinq` plus `s_vlan` and a C-VLAN range (`c_vlan_start`/`c_vlan_end`, or `c_vlan_range: "A-B"`). Configuration lives in the module-owned map `rs_qinq_config_map`, managed at runtime via `rsvlanctl set-qinq` / `show-qinq` / `del-qinq`. See [QinQ Optional Modules](../development/QinQ_Module.md).
+**Current State**: Implemented as two optional modules: `qinq` (ingress, stage 21) and `egress_qinq` (egress, stage 185). The core parser already understands double-tagged frames (outer `0x88A8` plus inner `0x8100`). The ingress module validates the S-VLAN, the C-VLAN range, and C-VLAN membership on frames that arrive already double-tagged; it now also pushes an S-tag (`0x88A8`, VID = `s_vlan`, PCP copied from the customer C-tag) onto frames that carry a single `0x8100` C-tag, after the same C-VLAN range and membership checks. Untagged frames on a QinQ port are dropped. The egress module pops existing tags and pushes a C-VLAN then S-VLAN stack. Ports are configured with `vlan_mode: qinq` plus `s_vlan` and a C-VLAN range (`c_vlan_start`/`c_vlan_end`, or `c_vlan_range: "A-B"`). Configuration lives in the module-owned map `rs_qinq_config_map`, managed at runtime via `rsvlanctl set-qinq` / `show-qinq` / `del-qinq`. See [QinQ Optional Modules](../development/QinQ_Module.md).
 
 **Remaining Gaps**:
-- Push an S-tag onto single-tagged frames on ingress (current ingress validates pre-tagged QinQ only)
+- Auto-provision untagged customer frames (no per-port default C-VLAN; untagged frames are currently dropped on QinQ ports)
 - Per-port outer TPID
 - S-VLAN to C-VLAN translation table (map-based)
-- Inner PCP/DEI preservation
+- Inner PCP/DEI preservation (`prio`/`ecn` reflect the outer tag only; egress rewrites both PCP fields from `ctx->prio`)
 
 **Requirements**:
 - Parse double-tagged frames: outer S-VLAN (EtherType 0x88A8) + inner C-VLAN (0x8100). **Implemented**
-- New port mode: `qinq` with ingress validation and egress double-tag push. **Implemented** (ingress S-tag push is Planned)
+- Validate S-VLAN, C-VLAN range, and C-VLAN membership on double-tagged ingress. **Implemented**
+- Push an S-tag onto single-tagged (C-tagged) frames on ingress. **Implemented** (`qinq` stage 21, declares `RS_FLAG_MODIFIES_PACKET`)
+- New port mode: `qinq` with ingress validation and egress double-tag push. **Implemented**
 - S-VLAN ↔ C-VLAN translation table (map-based). **Planned**
 - Profile configuration:
   ```yaml
@@ -364,5 +366,5 @@ Packet → Dispatcher → [STP module] → VLAN → ...
 
 ---
 
-*Last updated: 2026-03-10*
+*Last updated: 2026-12-15*
 *Related: [Architecture](../development/Architecture.md) · [Scenario Profiles](../usage/Scenario_Profiles.md) · [Platform Backlog](platform-backlog.md)*

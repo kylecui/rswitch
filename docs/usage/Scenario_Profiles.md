@@ -55,7 +55,7 @@ voqd_config:
 | Module | Stage | Description |
 |--------|-------|-------------|
 | `vlan` | 20 | VLAN tag processing (access/trunk/hybrid) |
-| `qinq` | 21 | QinQ 802.1ad ingress validation (optional) |
+| `qinq` | 21 | QinQ 802.1ad ingress S-tag push + validation (optional) |
 | `acl` | 30 | L3/L4 access control lists |
 | `route` | 50 | IPv4 LPM routing |
 | `mirror` | 70 | SPAN port mirroring |
@@ -87,7 +87,7 @@ rSwitch ships 6 curated profiles, organized from simplest to most complete. Lega
 
 ### QinQ profile notes
 
-`l2-qinq.yaml` sets `vlan_mode: qinq` on every port with `s_vlan: 200` and a C-VLAN range of `10-199`. The optional `qinq` (stage 21) and `egress_qinq` (stage 185) modules pass non-QinQ ports through, so the profile can mix QinQ and ordinary ports by overriding `vlan_mode` per port. In this tree, ingress validates frames that arrive already double-tagged; it does not push an S-tag onto single-tagged frames. See [QinQ Optional Modules](../development/QinQ_Module.md) for the full behavior and known gaps.
+`l2-qinq.yaml` sets `vlan_mode: qinq` on every port with `s_vlan: 200` and a C-VLAN range of `10-199`. The optional `qinq` (stage 21) and `egress_qinq` (stage 185) modules pass non-QinQ ports through, so the profile can mix QinQ and ordinary ports by overriding `vlan_mode` per port. Ingress validates frames that arrive already double-tagged and pushes an S-tag onto frames that carry a single `0x8100` C-tag; untagged frames are dropped. See [QinQ Optional Modules](../development/QinQ_Module.md) for the full behavior and known gaps.
 
 ### Port Defaults
 
