@@ -14,6 +14,9 @@
 #include <errno.h>
 #include <unistd.h>
 
+#include <linux/types.h>
+#include <rswitch_qinq_uapi.h>
+
 #include "../../user/loader/profile_parser.h"
 
 /* Minimal test framework (subset of rs_test.h without BPF deps) */
@@ -423,16 +426,22 @@ static int load_qinq_port(const char *port_body, struct rs_profile *p)
     return load_yaml(yaml, p);
 }
 
-static int find_xlate(const struct rs_profile *p, int port_idx, int dir, uint16_t from)
+static int find_xlate_kind(const struct rs_profile *p, int port_idx, int dir, int kind, uint16_t from)
 {
     int i;
 
     for (i = 0; i < p->xlate_count; i++) {
         if (p->xlates[i].port_idx == port_idx && p->xlates[i].dir == dir &&
-            p->xlates[i].from == from)
+            p->xlates[i].kind == kind && p->xlates[i].from == from)
             return i;
     }
     return -1;
+}
+
+/* Index of the port's C-VLAN (kind C) entry, -1 when there is none. */
+static int find_xlate(const struct rs_profile *p, int port_idx, int dir, uint16_t from)
+{
+    return find_xlate_kind(p, port_idx, dir, RS_PROFILE_XLATE_C, from);
 }
 
 /* profile_load() of the given key/value line must succeed and leave the
@@ -956,11 +965,690 @@ RS_TEST(test_load_l2_qinq_profile)
     RS_ASSERT_EQ(p.port_defaults.c_vlan_start, 10);
     RS_ASSERT_EQ(p.port_defaults.c_vlan_end, 199);
     RS_ASSERT_EQ(p.port_defaults.outer_tpid, 0);
+    RS_ASSERT_EQ(p.port_defaults.untagged_c_vlan, 0);
+    RS_ASSERT_EQ(p.port_defaults.untagged_pcp, 0);
+    RS_ASSERT_EQ(p.port_defaults.untagged_dei, 0);
     RS_ASSERT_EQ(p.port_count, 0);
     RS_ASSERT_EQ(p.xlate_count, 0);
     RS_ASSERT(p.xlates == NULL);
     RS_ASSERT(p.ingress_count >= 2 && p.egress_count >= 2);
     profile_free(&p);
+}
+
+/* ────────────────────────────────────────────────────────────────
+ * QinQ G5: untagged_c_vlan / untagged_pcp / untagged_dei
+ *
+ * Accepted under ports: and port_defaults:. The parser enforces
+ * untagged_c_vlan 0..4094, untagged_pcp 0..7, untagged_dei 0..1 and fails
+ * the whole load on a bad value (like outer_tpid). Whether
+ * untagged_c_vlan lies inside c_vlan_start..c_vlan_end is left to the
+ * loader.
+ * ──────────────────────────────────────────────────────────────── */
+
+/* profile_load() of the given untagged_* lines (already indented) must
+ * succeed and leave ports[0] untagged fields == (c_vlan, pcp, dei). */
+static void expect_port_untagged(const char *lines, int c_vlan, int pcp, int dei, const char *label)
+{
+    struct rs_profile p;
+    char body[512];
+
+    snprintf(body, sizeof(body),
+             "    s_vlan: 300\n    c_vlan_range: \"10-99\"\n%s    mac_learning: false\n", lines);
+    if (load_qinq_port(body, &p) != 0) {
+        printf("[ASSERT] %s: '%s' rejected\n", label, lines);
+        rs_current_test_failed = 1;
+        return;
+    }
+    if (p.port_count != 1 || p.ports[0].untagged_c_vlan != c_vlan ||
+        p.ports[0].untagged_pcp != pcp || p.ports[0].untagged_dei != dei) {
+        printf("[ASSERT] %s: '%s' parsed as c_vlan=%d pcp=%d dei=%d, expected %d/%d/%d\n",
+               label, lines, p.port_count == 1 ? p.ports[0].untagged_c_vlan : -1,
+               p.port_count == 1 ? p.ports[0].untagged_pcp : -1,
+               p.port_count == 1 ? p.ports[0].untagged_dei : -1, c_vlan, pcp, dei);
+        rs_current_test_failed = 1;
+    }
+    if (p.port_count == 1) {
+        /* The QinQ keys around the untagged_* lines are still read. */
+        RS_ASSERT_EQ(p.ports[0].vlan_mode, 4);
+        RS_ASSERT_EQ(p.ports[0].s_vlan, 300);
+        RS_ASSERT_EQ(p.ports[0].c_vlan_start, 10);
+        RS_ASSERT_EQ(p.ports[0].c_vlan_end, 99);
+        RS_ASSERT_EQ(p.ports[0].mac_learning, 0);
+    }
+    profile_free(&p);
+}
+
+static void expect_port_untagged_rejected(const char *line, const char *label)
+{
+    struct rs_profile p;
+    char body[512];
+
+    snprintf(body, sizeof(body),
+             "    s_vlan: 300\n    c_vlan_range: \"10-99\"\n    %s\n    mac_learning: true\n", line);
+    if (load_qinq_port(body, &p) == 0) {
+        printf("[ASSERT] %s: '%s' accepted (untagged_c_vlan=%d pcp=%d dei=%d)\n", label, line,
+               p.ports && p.port_count ? p.ports[0].untagged_c_vlan : -1,
+               p.ports && p.port_count ? p.ports[0].untagged_pcp : -1,
+               p.ports && p.port_count ? p.ports[0].untagged_dei : -1);
+        rs_current_test_failed = 1;
+        profile_free(&p);
+    }
+}
+
+/* "  <key>: <val>\n" for a port_defaults item, or an empty string when
+ * val is NULL (key absent). */
+static void opt_line(char *buf, size_t buflen, const char *key, const char *val)
+{
+    if (val)
+        snprintf(buf, buflen, "  %s: %s\n", key, val);
+    else
+        buf[0] = '\0';
+}
+
+/* ────────────────────────────────────────────────────────────────
+ * Test: untagged_* accepted values on a ports: item
+ * ──────────────────────────────────────────────────────────────── */
+RS_TEST(test_untagged_port_valid_values)
+{
+    expect_port_untagged("    untagged_c_vlan: 10\n", 10, 0, 0, "c_vlan only");
+    expect_port_untagged("    untagged_c_vlan: 4094\n", 4094, 0, 0, "c_vlan upper bound (range is the loader's check)");
+    expect_port_untagged("    untagged_c_vlan: 1\n", 1, 0, 0, "c_vlan lower bound");
+    expect_port_untagged("    untagged_c_vlan: 0\n", 0, 0, 0, "explicit 0 = disabled");
+    expect_port_untagged("    untagged_c_vlan: \"20\"\n", 20, 0, 0, "double-quoted");
+    expect_port_untagged("    untagged_c_vlan: '20'\n", 20, 0, 0, "single-quoted");
+    expect_port_untagged("    untagged_c_vlan: 20   # customer vlan\n", 20, 0, 0, "trailing comment");
+    expect_port_untagged("    untagged_c_vlan:   20  \n", 20, 0, 0, "padding");
+    expect_port_untagged("# untagged_c_vlan commented out\n", 0, 0, 0, "key absent");
+    expect_port_untagged("    untagged_pcp: 0\n", 0, 0, 0, "pcp 0");
+    expect_port_untagged("    untagged_pcp: 7\n", 0, 7, 0, "pcp 7");
+    expect_port_untagged("    untagged_pcp: \"5\"\n", 0, 5, 0, "pcp quoted");
+    expect_port_untagged("    untagged_dei: 0\n", 0, 0, 0, "dei 0");
+    expect_port_untagged("    untagged_dei: 1\n", 0, 0, 1, "dei 1");
+    expect_port_untagged("    untagged_pcp: 3   # pcp\n    untagged_dei: 1\n", 0, 3, 1, "pcp+dei, comment");
+    expect_port_untagged("    untagged_c_vlan: 30\n    untagged_pcp: 3\n    untagged_dei: 1\n",
+                         30, 3, 1, "all three in order");
+    expect_port_untagged("    untagged_dei: 1\n    untagged_c_vlan: 30\n    untagged_pcp: 6\n",
+                         30, 6, 1, "all three, any order");
+    expect_port_untagged("    untagged_pcp: 4\n    untagged_c_vlan: 30\n", 30, 4, 0, "pcp before c_vlan");
+    /* A repeated key takes the last value, like every other scalar key. */
+    expect_port_untagged("    untagged_c_vlan: 30\n    untagged_c_vlan: 40\n", 40, 0, 0, "repeated key: last wins");
+}
+
+/* ────────────────────────────────────────────────────────────────
+ * Test: untagged_c_vlan parses without a C-VLAN range (the loader
+ * validates the range) and on a port that does not set vlan_mode
+ * ──────────────────────────────────────────────────────────────── */
+RS_TEST(test_untagged_port_parses_without_range_or_mode)
+{
+    struct rs_profile p;
+    int ret;
+
+    ret = load_qinq_port("    untagged_c_vlan: 10\n    untagged_pcp: 3\n    untagged_dei: 1\n", &p);
+    RS_ASSERT_OK(ret);
+    if (ret == 0) {
+        RS_ASSERT_EQ(p.ports[0].s_vlan, 0);
+        RS_ASSERT_EQ(p.ports[0].c_vlan_start, 0);
+        RS_ASSERT_EQ(p.ports[0].c_vlan_end, 0);
+        RS_ASSERT_EQ(p.ports[0].untagged_c_vlan, 10);
+        RS_ASSERT_EQ(p.ports[0].untagged_pcp, 3);
+        RS_ASSERT_EQ(p.ports[0].untagged_dei, 1);
+        profile_free(&p);
+    }
+
+    ret = load_yaml(QINQ_HDR "ports:\n  - interface: ens34\n    untagged_c_vlan: 10\n", &p);
+    RS_ASSERT_OK(ret);
+    if (ret == 0) {
+        RS_ASSERT_EQ(p.port_count, 1);
+        if (p.port_count == 1) {
+            RS_ASSERT_EQ(p.ports[0].vlan_mode, 0);
+            RS_ASSERT_EQ(p.ports[0].untagged_c_vlan, 10);
+            RS_ASSERT_EQ(p.ports[0].enabled, 1);
+        }
+        profile_free(&p);
+    }
+}
+
+/* ────────────────────────────────────────────────────────────────
+ * Test: untagged_* accepted under port_defaults
+ * ──────────────────────────────────────────────────────────────── */
+RS_TEST(test_untagged_port_defaults_valid_values)
+{
+    static const struct { const char *c, *pcp, *dei; int ec, ep, ed; } cases[] = {
+        { "10", NULL, NULL, 10, 0, 0 },
+        { "0",  NULL, NULL, 0,  0, 0 },
+        { "4094", "7", "1", 4094, 7, 1 },
+        { "\"20\"", "3", NULL, 20, 3, 0 },
+        { NULL, "6", NULL, 0, 6, 0 },
+        { NULL, NULL, "1", 0, 0, 1 },
+    };
+    struct rs_profile p;
+    char yaml[512], lc[64], lp[64], ld[64];
+    size_t i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        opt_line(lc, sizeof(lc), "untagged_c_vlan", cases[i].c);
+        opt_line(lp, sizeof(lp), "untagged_pcp", cases[i].pcp);
+        opt_line(ld, sizeof(ld), "untagged_dei", cases[i].dei);
+        snprintf(yaml, sizeof(yaml),
+                 QINQ_HDR "port_defaults:\n  vlan_mode: qinq\n  s_vlan: 200\n  c_vlan_range: \"10-199\"\n"
+                 "%s%s%s  mac_learning: true\n",
+                 lc, lp, ld);
+        RS_ASSERT_OK(load_yaml(yaml, &p));
+        RS_ASSERT_EQ(p.has_port_defaults, 1);
+        RS_ASSERT_EQ(p.port_defaults.vlan_mode, 4);
+        RS_ASSERT_EQ(p.port_defaults.untagged_c_vlan, cases[i].ec);
+        RS_ASSERT_EQ(p.port_defaults.untagged_pcp, cases[i].ep);
+        RS_ASSERT_EQ(p.port_defaults.untagged_dei, cases[i].ed);
+        RS_ASSERT_EQ(p.port_defaults.s_vlan, 200);
+        RS_ASSERT_EQ(p.port_defaults.c_vlan_start, 10);
+        RS_ASSERT_EQ(p.port_defaults.c_vlan_end, 199);
+        RS_ASSERT_EQ(p.port_defaults.mac_learning, 1);
+        RS_ASSERT_EQ(p.port_count, 0);
+        profile_free(&p);
+    }
+}
+
+/* ────────────────────────────────────────────────────────────────
+ * Test: untagged_* rejects out-of-range and malformed values on a
+ * ports: item and under port_defaults
+ * ──────────────────────────────────────────────────────────────── */
+RS_TEST(test_untagged_rejects_out_of_range_and_garbage)
+{
+    static const char *const bad[] = {
+        "untagged_c_vlan: 4095",        /* reserved VID */
+        "untagged_c_vlan: 5000",        /* does not fit 12 bits */
+        "untagged_c_vlan: -1",
+        "untagged_c_vlan: abc",
+        "untagged_c_vlan: 1.5",         /* not an integer */
+        "untagged_c_vlan: 0x0A",        /* hex is not accepted here (decimal only) */
+        "untagged_c_vlan: 10x",         /* trailing garbage */
+        "untagged_c_vlan: 10 20",       /* two values */
+        "untagged_c_vlan:",             /* empty */
+        "untagged_c_vlan: \"\"",        /* empty, quoted */
+        "untagged_c_vlan: 99999999999999999999", /* overflows long */
+        "untagged_pcp: 8",
+        "untagged_pcp: 10",
+        "untagged_pcp: -1",
+        "untagged_pcp: 3.5",
+        "untagged_pcp: pcp",
+        "untagged_pcp:",
+        "untagged_dei: 2",
+        "untagged_dei: -1",
+        "untagged_dei: 1.0",
+        "untagged_dei: true",           /* not a boolean key */
+        "untagged_dei:",
+    };
+    struct rs_profile p;
+    char yaml[512];
+    size_t i;
+
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        expect_port_untagged_rejected(bad[i], "ports");
+
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        snprintf(yaml, sizeof(yaml),
+                 QINQ_HDR "port_defaults:\n  vlan_mode: qinq\n  s_vlan: 200\n  %s\n", bad[i]);
+        if (load_yaml(yaml, &p) == 0) {
+            printf("[ASSERT] port_defaults accepted '%s' (untagged_c_vlan=%d pcp=%d dei=%d)\n",
+                   bad[i], p.port_defaults.untagged_c_vlan, p.port_defaults.untagged_pcp,
+                   p.port_defaults.untagged_dei);
+            rs_current_test_failed = 1;
+            profile_free(&p);
+        }
+    }
+
+    /* A valid line in front does not make a bad one acceptable, and the
+     * load fails as a whole. */
+    expect_port_untagged_rejected("untagged_c_vlan: 10\n    untagged_pcp: 8", "ports, valid then bad");
+    expect_port_untagged_rejected("untagged_pcp: 3\n    untagged_dei: 1\n    untagged_c_vlan: 4095",
+                                  "ports, valid then bad c_vlan");
+}
+
+/* ────────────────────────────────────────────────────────────────
+ * Test: strtol() accepts a leading '+', so "+10" is untagged_c_vlan 10
+ * (documented edge, same as the translation lists)
+ * ──────────────────────────────────────────────────────────────── */
+RS_TEST(test_untagged_plus_sign_edge)
+{
+    expect_port_untagged("    untagged_c_vlan: +10\n", 10, 0, 0, "leading plus");
+    expect_port_untagged("    untagged_pcp: +3\n", 0, 3, 0, "leading plus on pcp");
+    expect_port_untagged("    untagged_dei: +1\n", 0, 0, 1, "leading plus on dei");
+    expect_port_untagged_rejected("untagged_pcp: ++3", "ports, double plus");
+}
+
+/* ────────────────────────────────────────────────────────────────
+ * Test: untagged_* on a ports: item is stored per port; the parser does
+ * not copy port_defaults into ports (the loader applies them)
+ * ──────────────────────────────────────────────────────────────── */
+RS_TEST(test_untagged_per_port_not_merged_from_defaults)
+{
+    struct rs_profile p;
+    int ret;
+
+    ret = load_yaml(QINQ_HDR
+                    "port_defaults:\n  vlan_mode: qinq\n  s_vlan: 200\n  c_vlan_range: \"10-199\"\n"
+                    "  untagged_c_vlan: 10\n  untagged_pcp: 3\n  untagged_dei: 1\n"
+                    "ports:\n"
+                    "  - interface: ens34\n    vlan_mode: qinq\n    s_vlan: 300\n    c_vlan_range: \"10-99\"\n"
+                    "  - interface: ens35\n    vlan_mode: qinq\n    s_vlan: 400\n    c_vlan_range: \"10-99\"\n"
+                    "    untagged_c_vlan: 20\n"
+                    "  - interface: ens36\n    vlan_mode: qinq\n    s_vlan: 500\n    c_vlan_range: \"10-99\"\n"
+                    "    untagged_c_vlan: 30\n    untagged_pcp: 7\n    untagged_dei: 0\n",
+                    &p);
+    RS_ASSERT_OK(ret);
+    if (ret != 0)
+        return;
+    RS_ASSERT_EQ(p.has_port_defaults, 1);
+    RS_ASSERT_EQ(p.port_defaults.untagged_c_vlan, 10);
+    RS_ASSERT_EQ(p.port_defaults.untagged_pcp, 3);
+    RS_ASSERT_EQ(p.port_defaults.untagged_dei, 1);
+    RS_ASSERT_EQ(p.port_count, 3);
+    if (p.port_count == 3) {
+        RS_ASSERT_STR_EQ(p.ports[0].interface, "ens34");
+        RS_ASSERT_EQ(p.ports[0].untagged_c_vlan, 0);
+        RS_ASSERT_EQ(p.ports[0].untagged_pcp, 0);
+        RS_ASSERT_EQ(p.ports[0].untagged_dei, 0);
+        RS_ASSERT_STR_EQ(p.ports[1].interface, "ens35");
+        RS_ASSERT_EQ(p.ports[1].untagged_c_vlan, 20);
+        RS_ASSERT_EQ(p.ports[1].untagged_pcp, 0);
+        RS_ASSERT_EQ(p.ports[1].untagged_dei, 0);
+        RS_ASSERT_STR_EQ(p.ports[2].interface, "ens36");
+        RS_ASSERT_EQ(p.ports[2].untagged_c_vlan, 30);
+        RS_ASSERT_EQ(p.ports[2].untagged_pcp, 7);
+        RS_ASSERT_EQ(p.ports[2].untagged_dei, 0);
+    }
+    profile_free(&p);
+}
+
+/* ────────────────────────────────────────────────────────────────
+ * QinQ G5: s_vlan_translate_in / s_vlan_translate_out (kind S)
+ * ──────────────────────────────────────────────────────────────── */
+
+/* ────────────────────────────────────────────────────────────────
+ * Test: s_vlan_translate_in / _out parse "from:to" lists per port and
+ * populate kind = S; c_vlan_* keys keep kind = C
+ * ──────────────────────────────────────────────────────────────── */
+RS_TEST(test_s_xlate_valid_lists_and_kind)
+{
+    struct rs_profile p;
+    int ret, i;
+
+    ret = load_qinq_port("    s_vlan: 300\n    c_vlan_range: \"10-99\"\n"
+                         "    s_vlan_translate_in: \"500:300, 501:300\"\n"
+                         "    s_vlan_translate_out: \"300:500\"\n"
+                         "    mac_learning: true\n",
+                         &p);
+    RS_ASSERT_OK(ret);
+    if (ret != 0)
+        return;
+    RS_ASSERT_EQ(p.port_count, 1);
+    RS_ASSERT_EQ(p.xlate_count, 3);
+    RS_ASSERT_EQ(p.xlates[0].port_idx, 0);
+    RS_ASSERT_EQ(p.xlates[0].dir, RS_PROFILE_XLATE_INGRESS);
+    RS_ASSERT_EQ(p.xlates[0].kind, RS_PROFILE_XLATE_S);
+    RS_ASSERT_EQ(p.xlates[0].from, 500);
+    RS_ASSERT_EQ(p.xlates[0].to, 300);
+    RS_ASSERT_EQ(p.xlates[1].kind, RS_PROFILE_XLATE_S);
+    RS_ASSERT_EQ(p.xlates[1].from, 501);
+    RS_ASSERT_EQ(p.xlates[1].to, 300);
+    RS_ASSERT_EQ(p.xlates[2].dir, RS_PROFILE_XLATE_EGRESS);
+    RS_ASSERT_EQ(p.xlates[2].kind, RS_PROFILE_XLATE_S);
+    RS_ASSERT_EQ(p.xlates[2].from, 300);
+    RS_ASSERT_EQ(p.xlates[2].to, 500);
+    for (i = 0; i < 3; i++)
+        RS_ASSERT_EQ(p.xlates[i].port_idx, 0);
+    RS_ASSERT_EQ(p.ports[0].mac_learning, 1);
+    RS_ASSERT_EQ(p.ports[0].s_vlan, 300);
+    profile_free(&p);
+
+    /* C and S lists on one port: entries in file order, each with the kind
+     * its key names. The same "from" (50) in kind C and kind S is allowed. */
+    ret = load_qinq_port("    s_vlan: 300\n    c_vlan_range: \"10-99\"\n"
+                         "    c_vlan_translate_in: \"50:60\"\n"
+                         "    s_vlan_translate_in: \"50:300\"\n"
+                         "    c_vlan_translate_out: \"60:50\"\n"
+                         "    s_vlan_translate_out: \"300:50\"\n",
+                         &p);
+    RS_ASSERT_OK(ret);
+    if (ret != 0)
+        return;
+    RS_ASSERT_EQ(p.xlate_count, 4);
+    if (p.xlate_count == 4) {
+        static const uint8_t kinds[] = { RS_PROFILE_XLATE_C, RS_PROFILE_XLATE_S,
+                                         RS_PROFILE_XLATE_C, RS_PROFILE_XLATE_S };
+        static const uint8_t dirs[] = { RS_PROFILE_XLATE_INGRESS, RS_PROFILE_XLATE_INGRESS,
+                                        RS_PROFILE_XLATE_EGRESS, RS_PROFILE_XLATE_EGRESS };
+        static const uint16_t froms[] = { 50, 50, 60, 300 };
+        static const uint16_t tos[] = { 60, 300, 50, 50 };
+
+        for (i = 0; i < 4; i++) {
+            RS_ASSERT_EQ(p.xlates[i].kind, kinds[i]);
+            RS_ASSERT_EQ(p.xlates[i].dir, dirs[i]);
+            RS_ASSERT_EQ(p.xlates[i].from, froms[i]);
+            RS_ASSERT_EQ(p.xlates[i].to, tos[i]);
+            RS_ASSERT_EQ(p.xlates[i].port_idx, 0);
+        }
+    }
+    RS_ASSERT_NE(find_xlate_kind(&p, 0, RS_PROFILE_XLATE_INGRESS, RS_PROFILE_XLATE_C, 50), -1);
+    RS_ASSERT_NE(find_xlate_kind(&p, 0, RS_PROFILE_XLATE_INGRESS, RS_PROFILE_XLATE_S, 50), -1);
+    RS_ASSERT_NE(find_xlate_kind(&p, 0, RS_PROFILE_XLATE_EGRESS, RS_PROFILE_XLATE_S, 300), -1);
+    /* The C-only helper must not see the kind S entries. */
+    RS_ASSERT_EQ(find_xlate(&p, 0, RS_PROFILE_XLATE_EGRESS, 300), -1);
+    RS_ASSERT_EQ(find_xlate_kind(&p, 0, RS_PROFILE_XLATE_EGRESS, RS_PROFILE_XLATE_C, 300), -1);
+    RS_ASSERT_EQ(find_xlate_kind(&p, 0, RS_PROFILE_XLATE_INGRESS, RS_PROFILE_XLATE_S, 60), -1);
+    profile_free(&p);
+}
+
+/* ────────────────────────────────────────────────────────────────
+ * Test: whitespace, quoting and bracket forms of an S translation list
+ * ──────────────────────────────────────────────────────────────── */
+RS_TEST(test_s_xlate_whitespace_and_quoting_forms)
+{
+    static const struct {
+        const char *line;
+        const char *label;
+        uint8_t dir;
+        int n;
+        uint16_t from[2], to[2];
+    } forms[] = {
+        { "s_vlan_translate_in: 500:300, 501:301", "unquoted",
+          RS_PROFILE_XLATE_INGRESS, 2, { 500, 501 }, { 300, 301 } },
+        { "s_vlan_translate_in: \"500:300, 501:301\"", "double-quoted",
+          RS_PROFILE_XLATE_INGRESS, 2, { 500, 501 }, { 300, 301 } },
+        { "s_vlan_translate_in: '500:300, 501:301'", "single-quoted",
+          RS_PROFILE_XLATE_INGRESS, 2, { 500, 501 }, { 300, 301 } },
+        { "s_vlan_translate_in: \"  500:300 ,  501:301  \"", "padding inside quotes",
+          RS_PROFILE_XLATE_INGRESS, 2, { 500, 501 }, { 300, 301 } },
+        { "s_vlan_translate_in:   500 : 300 , 501 : 301", "spaces around colons",
+          RS_PROFILE_XLATE_INGRESS, 2, { 500, 501 }, { 300, 301 } },
+        { "s_vlan_translate_in: \"[500:300, 501:301]\"", "bracketed, quoted",
+          RS_PROFILE_XLATE_INGRESS, 2, { 500, 501 }, { 300, 301 } },
+        { "s_vlan_translate_in: [500:300, 501:301]", "bracketed",
+          RS_PROFILE_XLATE_INGRESS, 2, { 500, 501 }, { 300, 301 } },
+        { "s_vlan_translate_out: \"300:500\"   # wire s-vlan", "trailing comment, egress key",
+          RS_PROFILE_XLATE_EGRESS, 1, { 300, 0 }, { 500, 0 } },
+        { "s_vlan_translate_out: 300:500\t# tab before comment", "tab comment, egress key",
+          RS_PROFILE_XLATE_EGRESS, 1, { 300, 0 }, { 500, 0 } },
+    };
+    struct rs_profile p;
+    char body[256];
+    size_t i;
+    int ret, j, bad;
+
+    for (i = 0; i < sizeof(forms) / sizeof(forms[0]); i++) {
+        snprintf(body, sizeof(body), "    s_vlan: 300\n    %s\n    mac_learning: true\n", forms[i].line);
+        ret = load_qinq_port(body, &p);
+        if (ret != 0) {
+            printf("[ASSERT] %s form rejected: '%s'\n", forms[i].label, forms[i].line);
+            rs_current_test_failed = 1;
+            continue;
+        }
+        bad = p.xlate_count != forms[i].n || p.xlates[0].dir != forms[i].dir ||
+              p.xlates[0].kind != RS_PROFILE_XLATE_S || p.xlates[0].port_idx != 0;
+        for (j = 0; !bad && j < forms[i].n; j++)
+            bad = p.xlates[j].dir != forms[i].dir || p.xlates[j].kind != RS_PROFILE_XLATE_S ||
+                  p.xlates[j].from != forms[i].from[j] || p.xlates[j].to != forms[i].to[j];
+        if (bad) {
+            printf("[ASSERT] %s form: got %d entries", forms[i].label, p.xlate_count);
+            for (ret = 0; ret < p.xlate_count; ret++)
+                printf(" [%d:%u->%u dir=%u kind=%u]", p.xlates[ret].port_idx, p.xlates[ret].from,
+                       p.xlates[ret].to, p.xlates[ret].dir, p.xlates[ret].kind);
+            printf(" for '%s'\n", forms[i].line);
+            rs_current_test_failed = 1;
+        }
+        if (p.port_count == 1 && p.ports[0].mac_learning != 1) {
+            printf("[ASSERT] %s form: the line after the list was not read\n", forms[i].label);
+            rs_current_test_failed = 1;
+        }
+        profile_free(&p);
+    }
+}
+
+/* ────────────────────────────────────────────────────────────────
+ * Test: malformed S translation entries are rejected at parse time
+ * ──────────────────────────────────────────────────────────────── */
+RS_TEST(test_s_xlate_rejects_malformed)
+{
+    static const char *const bad[] = {
+        "s_vlan_translate_in: \"500\"",              /* no target */
+        "s_vlan_translate_in:",                      /* empty */
+        "s_vlan_translate_in: \"\"",                 /* empty list */
+        "s_vlan_translate_in: \"[]\"",               /* empty bracket list */
+        "s_vlan_translate_in: \"500:300, 501\"",     /* second entry without target */
+        "s_vlan_translate_in: \"500:300,\"",         /* trailing comma */
+        "s_vlan_translate_in: \"500:300:400\"",      /* second colon */
+        "s_vlan_translate_in: \"a:b\"",              /* not numbers */
+        "s_vlan_translate_in: \"500.5:300\"",        /* not an integer */
+        "s_vlan_translate_in: \"-1:300\"",           /* negative */
+        "s_vlan_translate_in: \"500x:300\"",         /* trailing garbage */
+        "s_vlan_translate_in: \"0:300\"",            /* VID 0 */
+        "s_vlan_translate_in: \"500:0\"",
+        "s_vlan_translate_in: \"4095:300\"",         /* reserved VIDs */
+        "s_vlan_translate_in: \"500:4095\"",
+        "s_vlan_translate_in: \"5000:300\"",         /* does not fit 12 bits */
+        "s_vlan_translate_out: \"300\"",             /* egress key: no target */
+        "s_vlan_translate_out: \"300:500:600\"",
+        "s_vlan_translate_out: \"300:4095\"",
+        "s_vlan_translate_out: \"0:500\"",
+        "s_vlan_translate_out: \"99999999999999999999:500\"", /* overflows long */
+    };
+    struct rs_profile p;
+    char body[256];
+    size_t i;
+    int ret;
+
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        snprintf(body, sizeof(body), "    s_vlan: 300\n    %s\n    mac_learning: true\n", bad[i]);
+        ret = load_qinq_port(body, &p);
+        if (ret == 0) {
+            printf("[ASSERT] accepted malformed '%s' (%d entries)\n", bad[i], p.xlate_count);
+            rs_current_test_failed = 1;
+        }
+        profile_free(&p);
+    }
+
+    /* A valid S entry in front does not make a malformed one acceptable. */
+    snprintf(body, sizeof(body), "    s_vlan: 300\n    s_vlan_translate_in: \"500:300, 501\"\n");
+    ret = load_qinq_port(body, &p);
+    RS_ASSERT_NE(ret, 0);
+    profile_free(&p);
+}
+
+/* ────────────────────────────────────────────────────────────────
+ * Test: from == to is rejected for S entries
+ * ──────────────────────────────────────────────────────────────── */
+RS_TEST(test_s_xlate_rejects_from_eq_to)
+{
+    struct rs_profile p;
+    char body[256];
+    int ret;
+
+    snprintf(body, sizeof(body), "    s_vlan: 300\n    s_vlan_translate_in: \"500:500\"\n");
+    ret = load_qinq_port(body, &p);
+    RS_ASSERT_NE(ret, 0);
+
+    snprintf(body, sizeof(body), "    s_vlan: 300\n    s_vlan_translate_out: \"300:300\"\n");
+    ret = load_qinq_port(body, &p);
+    RS_ASSERT_NE(ret, 0);
+
+    snprintf(body, sizeof(body),
+             "    s_vlan: 300\n    s_vlan_translate_in: \"500:300, 501:501\"\n");
+    ret = load_qinq_port(body, &p);
+    RS_ASSERT_NE(ret, 0);
+
+    snprintf(body, sizeof(body),
+             "    s_vlan: 300\n    c_vlan_translate_in: \"10:100\"\n    s_vlan_translate_out: \"4094:4094\"\n");
+    ret = load_qinq_port(body, &p);
+    RS_ASSERT_NE(ret, 0);
+}
+
+/* ────────────────────────────────────────────────────────────────
+ * Test: the duplicate check is keyed on (port, dir, kind, from): the
+ * same "from" twice within one kind is rejected, the same "from" across
+ * kind C and kind S, across directions or across ports is not
+ * ──────────────────────────────────────────────────────────────── */
+RS_TEST(test_xlate_duplicate_keyed_on_kind)
+{
+    struct rs_profile p;
+    char body[512];
+    int ret;
+
+    /* Rejected: duplicate within kind S. */
+    snprintf(body, sizeof(body),
+             "    s_vlan: 300\n    s_vlan_translate_in: \"500:300, 500:301\"\n");
+    ret = load_qinq_port(body, &p);
+    RS_ASSERT_NE(ret, 0);
+
+    snprintf(body, sizeof(body),
+             "    s_vlan: 300\n    s_vlan_translate_in: \"500:300\"\n    s_vlan_translate_in: \"500:301\"\n");
+    ret = load_qinq_port(body, &p);
+    RS_ASSERT_NE(ret, 0);
+
+    snprintf(body, sizeof(body),
+             "    s_vlan: 300\n    s_vlan_translate_out: \"300:500, 300:501\"\n");
+    ret = load_qinq_port(body, &p);
+    RS_ASSERT_NE(ret, 0);
+
+    /* Rejected: duplicate within kind C, S entries around it notwithstanding. */
+    snprintf(body, sizeof(body),
+             "    s_vlan: 300\n    s_vlan_translate_in: \"500:300\"\n"
+             "    c_vlan_translate_in: \"10:100\"\n    c_vlan_translate_in: \"10:101\"\n");
+    ret = load_qinq_port(body, &p);
+    RS_ASSERT_NE(ret, 0);
+
+    /* Accepted: same "from" in kind C and kind S, same direction. */
+    snprintf(body, sizeof(body),
+             "    s_vlan: 300\n    c_vlan_translate_in: \"500:100\"\n    s_vlan_translate_in: \"500:300\"\n");
+    ret = load_qinq_port(body, &p);
+    RS_ASSERT_OK(ret);
+    if (ret == 0) {
+        int c = find_xlate_kind(&p, 0, RS_PROFILE_XLATE_INGRESS, RS_PROFILE_XLATE_C, 500);
+        int s = find_xlate_kind(&p, 0, RS_PROFILE_XLATE_INGRESS, RS_PROFILE_XLATE_S, 500);
+
+        RS_ASSERT_EQ(p.xlate_count, 2);
+        RS_ASSERT_NE(c, -1);
+        RS_ASSERT_NE(s, -1);
+        if (c >= 0 && s >= 0) {
+            RS_ASSERT_EQ(p.xlates[c].to, 100);
+            RS_ASSERT_EQ(p.xlates[s].to, 300);
+            RS_ASSERT(c != s);
+        }
+        profile_free(&p);
+    }
+
+    /* Accepted: same "from" in kind S, opposite directions. */
+    snprintf(body, sizeof(body),
+             "    s_vlan: 300\n    s_vlan_translate_in: \"500:300\"\n    s_vlan_translate_out: \"500:700\"\n");
+    ret = load_qinq_port(body, &p);
+    RS_ASSERT_OK(ret);
+    if (ret == 0) {
+        RS_ASSERT_EQ(p.xlate_count, 2);
+        RS_ASSERT_NE(find_xlate_kind(&p, 0, RS_PROFILE_XLATE_INGRESS, RS_PROFILE_XLATE_S, 500), -1);
+        RS_ASSERT_NE(find_xlate_kind(&p, 0, RS_PROFILE_XLATE_EGRESS, RS_PROFILE_XLATE_S, 500), -1);
+        profile_free(&p);
+    }
+
+    /* Accepted: the same entries on another port keep their own port_idx. */
+    ret = load_yaml(QINQ_HDR "ports:\n"
+                    "  - interface: ens34\n    vlan_mode: qinq\n    s_vlan: 300\n"
+                    "    s_vlan_translate_in: \"500:300\"\n    c_vlan_translate_in: \"500:100\"\n"
+                    "  - interface: ens35\n    vlan_mode: qinq\n    s_vlan: 400\n"
+                    "    s_vlan_translate_in: \"500:400\"\n    c_vlan_translate_in: \"500:200\"\n"
+                    "    s_vlan_translate_out: \"400:500\"\n",
+                    &p);
+    RS_ASSERT_OK(ret);
+    if (ret == 0) {
+        int s0 = find_xlate_kind(&p, 0, RS_PROFILE_XLATE_INGRESS, RS_PROFILE_XLATE_S, 500);
+        int s1 = find_xlate_kind(&p, 1, RS_PROFILE_XLATE_INGRESS, RS_PROFILE_XLATE_S, 500);
+        int c0 = find_xlate_kind(&p, 0, RS_PROFILE_XLATE_INGRESS, RS_PROFILE_XLATE_C, 500);
+        int c1 = find_xlate_kind(&p, 1, RS_PROFILE_XLATE_INGRESS, RS_PROFILE_XLATE_C, 500);
+        int e1 = find_xlate_kind(&p, 1, RS_PROFILE_XLATE_EGRESS, RS_PROFILE_XLATE_S, 400);
+
+        RS_ASSERT_EQ(p.port_count, 2);
+        RS_ASSERT_EQ(p.xlate_count, 5);
+        RS_ASSERT_NE(s0, -1);
+        RS_ASSERT_NE(s1, -1);
+        RS_ASSERT_NE(c0, -1);
+        RS_ASSERT_NE(c1, -1);
+        RS_ASSERT_NE(e1, -1);
+        if (s0 >= 0 && s1 >= 0 && c0 >= 0 && c1 >= 0 && e1 >= 0 && p.xlate_count == 5) {
+            RS_ASSERT_EQ(p.xlates[s0].to, 300);
+            RS_ASSERT_EQ(p.xlates[s1].to, 400);
+            RS_ASSERT_EQ(p.xlates[c0].to, 100);
+            RS_ASSERT_EQ(p.xlates[c1].to, 200);
+            RS_ASSERT_EQ(p.xlates[e1].to, 500);
+            RS_ASSERT_EQ(p.xlates[e1].kind, RS_PROFILE_XLATE_S);
+            RS_ASSERT_EQ(p.xlates[e1].port_idx, 1);
+        }
+        RS_ASSERT_EQ(find_xlate_kind(&p, 0, RS_PROFILE_XLATE_EGRESS, RS_PROFILE_XLATE_S, 300), -1);
+        RS_ASSERT_EQ(find_xlate_kind(&p, 0, RS_PROFILE_XLATE_EGRESS, RS_PROFILE_XLATE_S, 400), -1);
+        profile_free(&p);
+    }
+}
+
+/* ────────────────────────────────────────────────────────────────
+ * Test: s_vlan_translate_in / _out are per port only and rejected
+ * under port_defaults (like the c_vlan_* keys)
+ * ──────────────────────────────────────────────────────────────── */
+RS_TEST(test_s_xlate_rejected_in_port_defaults)
+{
+    struct rs_profile p;
+    char yaml[512];
+    int ret;
+
+    snprintf(yaml, sizeof(yaml),
+             QINQ_HDR "port_defaults:\n  vlan_mode: qinq\n  s_vlan: 200\n"
+             "  s_vlan_translate_in: \"500:200\"\n");
+    ret = load_yaml(yaml, &p);
+    RS_ASSERT_NE(ret, 0);
+
+    snprintf(yaml, sizeof(yaml),
+             QINQ_HDR "port_defaults:\n  vlan_mode: qinq\n  s_vlan: 200\n"
+             "  s_vlan_translate_out: \"200:500\"\n");
+    ret = load_yaml(yaml, &p);
+    RS_ASSERT_NE(ret, 0);
+}
+
+/* ────────────────────────────────────────────────────────────────
+ * Test: a ports: item without interface drops its S entries too
+ * ──────────────────────────────────────────────────────────────── */
+RS_TEST(test_s_xlate_item_without_interface_dropped)
+{
+    struct rs_profile p;
+    int ret;
+
+    ret = load_yaml(QINQ_HDR "ports:\n"
+                    "  - vlan_mode: qinq\n    s_vlan: 999\n    s_vlan_translate_in: \"500:999\"\n"
+                    "  - interface: ens34\n    vlan_mode: qinq\n    s_vlan: 300\n"
+                    "    s_vlan_translate_in: \"500:300\"\n",
+                    &p);
+    RS_ASSERT_OK(ret);
+    if (ret != 0)
+        return;
+    RS_ASSERT_EQ(p.port_count, 1);
+    RS_ASSERT_EQ(p.xlate_count, 1);
+    if (p.xlate_count == 1) {
+        RS_ASSERT_EQ(p.xlates[0].port_idx, 0);
+        RS_ASSERT_EQ(p.xlates[0].kind, RS_PROFILE_XLATE_S);
+        RS_ASSERT_EQ(p.xlates[0].to, 300);
+    }
+    if (p.port_count == 1)
+        RS_ASSERT_STR_EQ(p.ports[0].interface, "ens34");
+    profile_free(&p);
+}
+
+/* ────────────────────────────────────────────────────────────────
+ * Test: the profile kind / dir enums are the UAPI values the loader
+ * writes into rs_qinq_xlate_map
+ * ──────────────────────────────────────────────────────────────── */
+RS_TEST(test_xlate_enums_match_uapi)
+{
+    RS_ASSERT_EQ(RS_PROFILE_XLATE_INGRESS, RS_QINQ_XLATE_INGRESS);
+    RS_ASSERT_EQ(RS_PROFILE_XLATE_EGRESS, RS_QINQ_XLATE_EGRESS);
+    RS_ASSERT_EQ(RS_PROFILE_XLATE_C, RS_QINQ_XLATE_C);
+    RS_ASSERT_EQ(RS_PROFILE_XLATE_S, RS_QINQ_XLATE_S);
+    RS_ASSERT_EQ(RS_PROFILE_XLATE_S, 1);
+    RS_ASSERT(RS_MAX_PROFILE_XLATES <= RS_MAX_QINQ_XLATES);
 }
 
 
@@ -1008,6 +1696,20 @@ int main(int argc, char **argv)
     RS_RUN_TEST(test_xlate_long_list_and_line_limit);
     RS_RUN_TEST(test_xlate_item_without_interface_dropped);
     RS_RUN_TEST(test_load_l2_qinq_profile);
+    RS_RUN_TEST(test_untagged_port_valid_values);
+    RS_RUN_TEST(test_untagged_port_parses_without_range_or_mode);
+    RS_RUN_TEST(test_untagged_port_defaults_valid_values);
+    RS_RUN_TEST(test_untagged_rejects_out_of_range_and_garbage);
+    RS_RUN_TEST(test_untagged_plus_sign_edge);
+    RS_RUN_TEST(test_untagged_per_port_not_merged_from_defaults);
+    RS_RUN_TEST(test_s_xlate_valid_lists_and_kind);
+    RS_RUN_TEST(test_s_xlate_whitespace_and_quoting_forms);
+    RS_RUN_TEST(test_s_xlate_rejects_malformed);
+    RS_RUN_TEST(test_s_xlate_rejects_from_eq_to);
+    RS_RUN_TEST(test_xlate_duplicate_keyed_on_kind);
+    RS_RUN_TEST(test_s_xlate_rejected_in_port_defaults);
+    RS_RUN_TEST(test_s_xlate_item_without_interface_dropped);
+    RS_RUN_TEST(test_xlate_enums_match_uapi);
 
     printf("\n%d/%d tests passed\n", rs_tests_passed, rs_tests_run);
     return rs_tests_failed == 0 ? 0 : 1;

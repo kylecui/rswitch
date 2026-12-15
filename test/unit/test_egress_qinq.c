@@ -24,8 +24,10 @@
  *   E5  rs_qinq_tpid_map / rs_qinq_xlate_map exist with the shared UAPI
  *       layout and capacity (per-port outer TPID, C-VLAN translation)
  *   E6  entries round-trip through both maps with the UAPI key/value
+ *   E7  rs_qinq_untag_map is not part of this object (ingress-owned, ABI
+ *       2.3) and kind S / kind C entries of the same {ifindex, vid, dir}
+ *       are distinct keys
  */
-#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,8 +40,6 @@
 #include <bpf/libbpf.h>
 
 #include <rswitch_qinq_uapi.h>
-
-#include "../../user/common/rs_log.h"
 
 #include "rs_test.h"
 #include "test_packets.h"
@@ -307,6 +307,61 @@ RS_TEST(test_e4_test_run_attempt)
     }
 }
 
+/* E7: rs_qinq_untag_map is defined by the ingress module only
+ * (RS_QINQ_UNTAG_MAP_OWNER in qinq.bpf.c); egress_qinq must not bind it.
+ * rs_qinq_xlate_map keys on {ifindex, vid, dir, kind}: a kind S and a kind
+ * C entry for the same port/VID/direction coexist without shadowing. */
+RS_TEST(test_e7_untag_map_not_owned_and_kind_s_xlate_key)
+{
+    struct bpf_map *xlate_map;
+    struct rs_qinq_xlate_key key = {
+        .ifindex = 5,
+        .vid     = 300,
+        .dir     = RS_QINQ_XLATE_EGRESS,
+        .kind    = RS_QINQ_XLATE_S,
+    };
+    struct rs_qinq_xlate_val val_s = { .new_vid = 700, .reserved = 0 };
+    struct rs_qinq_xlate_val val_c = { .new_vid = 900, .reserved = 0 };
+    struct rs_qinq_xlate_val val_out;
+    int xfd;
+
+    RS_ASSERT(g_obj != NULL);
+    if (!g_obj)
+        return;
+
+    RS_ASSERT(bpf_object__find_map_by_name(g_obj, "rs_qinq_untag_map") == NULL);
+
+    xlate_map = bpf_object__find_map_by_name(g_obj, "rs_qinq_xlate_map");
+    RS_ASSERT(xlate_map != NULL);
+    if (!xlate_map)
+        return;
+    xfd = bpf_map__fd(xlate_map);
+
+    RS_ASSERT_OK(bpf_map_update_elem(xfd, &key, &val_s, BPF_ANY));
+    memset(&val_out, 0xAA, sizeof(val_out));
+    RS_ASSERT_OK(bpf_map_lookup_elem(xfd, &key, &val_out));
+    RS_ASSERT_EQ(val_out.new_vid, 700);
+
+    key.kind = RS_QINQ_XLATE_C;
+    RS_ASSERT_EQ(bpf_map_lookup_elem(xfd, &key, &val_out), -ENOENT);
+    RS_ASSERT_OK(bpf_map_update_elem(xfd, &key, &val_c, BPF_ANY));
+
+    key.kind = RS_QINQ_XLATE_S;
+    memset(&val_out, 0xAA, sizeof(val_out));
+    RS_ASSERT_OK(bpf_map_lookup_elem(xfd, &key, &val_out));
+    RS_ASSERT_EQ(val_out.new_vid, 700);
+
+    key.kind = RS_QINQ_XLATE_C;
+    memset(&val_out, 0xAA, sizeof(val_out));
+    RS_ASSERT_OK(bpf_map_lookup_elem(xfd, &key, &val_out));
+    RS_ASSERT_EQ(val_out.new_vid, 900);
+
+    RS_ASSERT_OK(bpf_map_delete_elem(xfd, &key));
+    key.kind = RS_QINQ_XLATE_S;
+    RS_ASSERT_OK(bpf_map_delete_elem(xfd, &key));
+    RS_ASSERT_EQ(bpf_map_lookup_elem(xfd, &key, &val_out), -ENOENT);
+}
+
 RS_TEST_SUITE_BEGIN()
     ;
     if (argc < 2) {
@@ -324,6 +379,7 @@ RS_TEST_SUITE_BEGIN()
     RS_RUN_TEST(test_e4_test_run_attempt);
     RS_RUN_TEST(test_e5_qinq_tpid_xlate_maps_shape);
     RS_RUN_TEST(test_e6_qinq_tpid_xlate_roundtrip);
+    RS_RUN_TEST(test_e7_untag_map_not_owned_and_kind_s_xlate_key);
 
     if (g_obj)
         bpf_object__close(g_obj);

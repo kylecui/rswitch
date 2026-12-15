@@ -78,6 +78,7 @@ struct qinq_maps {
     struct bpf_map *qinq_map;
     struct bpf_map *tpid_map;   /* rs_qinq_tpid_map: ifindex -> outer S-tag TPID */
     struct bpf_map *xlate_map;  /* rs_qinq_xlate_map: {ifindex, vid, dir, kind} -> new_vid */
+    struct bpf_map *untag_map;  /* rs_qinq_untag_map: ifindex -> untagged provisioning (ABI 2.3) */
 };
 
 static const char *g_obj_path;
@@ -231,6 +232,17 @@ static void prep_ctx_untagged(struct rs_ctx *ctx, __u32 ifindex)
     ctx->layers.payload_offset = UNTAG_PL_OFF;
 }
 
+/* The dispatcher counts a tag in vlan_depth only when its VID is > 0, so a
+ * VID-0 priority tag leaves depth 0 while still shifting the offsets by 4. */
+static void prep_ctx_prio_tag(struct rs_ctx *ctx, __u32 ifindex)
+{
+    prep_ctx(ctx, ifindex);
+    ctx->layers.vlan_depth = 0;
+    ctx->layers.l3_offset = CTAG_L3_OFF;
+    ctx->layers.l4_offset = CTAG_L4_OFF;
+    ctx->layers.payload_offset = CTAG_PL_OFF;
+}
+
 static void build_ctag_pkt(struct test_pkt_vlan_ipv4_tcp *pkt, __u16 c_vlan, __u8 c_prio)
 {
     build_vlan_ipv4_tcp_pkt(pkt, c_vlan, 0x0a000001U, 0x0a000002U, 12345, 80);
@@ -313,6 +325,7 @@ static int find_qinq_maps(struct bpf_object *obj, struct qinq_maps *m)
     m->qinq_map = bpf_object__find_map_by_name(obj, "rs_qinq_config_map");
     m->tpid_map = bpf_object__find_map_by_name(obj, "rs_qinq_tpid_map");
     m->xlate_map = bpf_object__find_map_by_name(obj, "rs_qinq_xlate_map");
+    m->untag_map = bpf_object__find_map_by_name(obj, "rs_qinq_untag_map");
 
     RS_ASSERT(m->ctx_map != NULL);
     RS_ASSERT(m->port_map != NULL);
@@ -320,15 +333,18 @@ static int find_qinq_maps(struct bpf_object *obj, struct qinq_maps *m)
     RS_ASSERT(m->qinq_map != NULL);
     RS_ASSERT(m->tpid_map != NULL);
     RS_ASSERT(m->xlate_map != NULL);
+    /* qinq owns rs_qinq_untag_map (it is the only object that defines it). */
+    RS_ASSERT(m->untag_map != NULL);
 
     /* The G3 maps must match the shared UAPI layout the test writes. */
     assert_map_shape(m->qinq_map, BPF_MAP_TYPE_HASH, sizeof(__u32), sizeof(struct rs_qinq_config));
     assert_map_shape(m->tpid_map, BPF_MAP_TYPE_HASH, sizeof(__u32), sizeof(struct rs_qinq_tpid_cfg));
     assert_map_shape(m->xlate_map, BPF_MAP_TYPE_HASH, sizeof(struct rs_qinq_xlate_key),
                      sizeof(struct rs_qinq_xlate_val));
+    assert_map_shape(m->untag_map, BPF_MAP_TYPE_HASH, sizeof(__u32), sizeof(struct rs_qinq_untag_cfg));
 
     return (m->ctx_map && m->port_map && m->vlan_map && m->qinq_map &&
-            m->tpid_map && m->xlate_map) ? 0 : -1;
+            m->tpid_map && m->xlate_map && m->untag_map) ? 0 : -1;
 }
 
 static void setup_qinq_port(const struct qinq_maps *m,
@@ -432,6 +448,13 @@ static void fix_xlate(const struct qinq_fix *f, __u32 ifindex, __u16 vid, __u8 d
     struct rs_qinq_xlate_val val = { .new_vid = new_vid, .reserved = 0 };
 
     RS_ASSERT_OK(bpf_map_update_elem(bpf_map__fd(f->maps.xlate_map), &key, &val, BPF_ANY));
+}
+
+static void fix_untag(const struct qinq_fix *f, __u32 ifindex, __u16 c_vlan, __u8 pcp, __u8 dei)
+{
+    struct rs_qinq_untag_cfg cfg = { .c_vlan = c_vlan, .pcp = pcp, .dei = dei, .reserved = 0 };
+
+    RS_ASSERT_OK(bpf_map_update_elem(bpf_map__fd(f->maps.untag_map), &ifindex, &cfg, BPF_ANY));
 }
 
 /* Offsets the dispatcher records for an 802.1ad frame: eth(14)+2 tags(8)=22
@@ -1155,8 +1178,8 @@ RS_TEST(test_p3_single_ctag_not_member_drop)
     bpf_object__close(obj);
 }
 
-/* P4: untagged (and other EtherType) frames on a QinQ port -> drop; untagged
- * customer frames are not auto-provisioned. */
+/* P4: untagged (and other EtherType) frames on a QinQ port without an
+ * rs_qinq_untag_map entry -> drop; provisioning is opt-in per port (U1). */
 RS_TEST(test_p4_untagged_on_qinq_port_drop)
 {
     struct bpf_object *obj;
@@ -2081,6 +2104,644 @@ RS_TEST(test_c2_case_b_c_prio_to_s_prio_ecn_kept)
     fix_close(&f);
 }
 
+/* ── G5: untagged / VID-0 priority-tag provisioning (rs_qinq_untag_map) ── */
+
+/* Config of the U tests: S-VLAN 200, customer range 10..99. */
+static const struct rs_qinq_config u_qcfg = { .s_vlan = 200, .c_vlan_start = 10, .c_vlan_end = 99, .pad = 0 };
+
+/* Untagged frame as Case U hands it on: MACs, [tpid, s_tci], the built C-tag
+ * [0x8100, c_tci, original EtherType], then the input from its EtherType
+ * field on (8 bytes more than the input). */
+static void assert_provisioned_frame(const struct qinq_run_out *out,
+                                     const unsigned char *pkt, __u32 pkt_len,
+                                     __u16 tpid, __u16 s_tci, __u16 c_tci)
+{
+    RS_ASSERT_EQ(out->data_size_out, pkt_len + 8);
+    RS_ASSERT(memcmp(out->data, pkt, 2 * TEST_ETH_ALEN) == 0);
+    RS_ASSERT_EQ(rd_be16(out->data + 12), tpid);
+    RS_ASSERT_EQ(rd_be16(out->data + 14), s_tci);
+    RS_ASSERT_EQ(rd_be16(out->data + 16), 0x8100);
+    RS_ASSERT_EQ(rd_be16(out->data + 18), c_tci);
+    RS_ASSERT_EQ(rd_be16(out->data + 20), rd_be16(pkt + 12));
+    RS_ASSERT(memcmp(out->data + 22, pkt + 14, pkt_len - 14) == 0);
+}
+
+/* Port 5 provisioned with (c_vlan, pcp, dei) receives an untagged IPv4/TCP
+ * frame over a dispatcher-like ctx with the 0xFF priority sentinel: the
+ * frame must come back double-tagged with the S-tag [tpid, s_vlan, pcp, 0]
+ * and the C-tag [0x8100, exp_c_vid, pcp, dei]. */
+static void check_untagged_provision(struct qinq_fix *f, __u16 s_vlan, __u16 c_vlan,
+                                     __u8 pcp, __u8 dei, __u16 tpid, __u16 exp_c_vid)
+{
+    struct rs_ctx ctx, out_ctx;
+    struct qinq_run_out out;
+    struct test_pkt_ipv4_tcp pkt;
+
+    fix_untag(f, 5, c_vlan, pcp, dei);
+    build_ipv4_tcp_pkt(&pkt, 0x0a000001U, 0x0a000002U, 12345, 80, 0);
+    prep_ctx_untagged(&ctx, 5);
+    ctx.prio = 0xFF;
+    ctx.ecn = 2;
+    fix_run(f, &ctx, &pkt, sizeof(pkt), &out, &out_ctx);
+
+    RS_ASSERT_EQ(out.retval, XDP_DROP);
+    assert_provisioned_frame(&out, (const unsigned char *)&pkt, sizeof(pkt), tpid,
+                             qinq_tci(pcp, 0, s_vlan), qinq_tci(pcp, dei, exp_c_vid));
+    assert_accepted_double_tag(&out_ctx, s_vlan, exp_c_vid, pcp);
+    RS_ASSERT_EQ(out_ctx.layers.l3_offset, UNTAG_L3_OFF + 8);
+    RS_ASSERT_EQ(out_ctx.layers.l4_offset, UNTAG_L4_OFF + 8);
+    RS_ASSERT_EQ(out_ctx.layers.payload_offset, UNTAG_PL_OFF + 8);
+    RS_ASSERT_EQ(out_ctx.modified, 0);
+    RS_ASSERT_EQ(out_ctx.ecn, 2);
+}
+
+/* Port 5 provisioned with (c_vlan, pcp, dei) receives a VID-0 priority tag
+ * carrying (pcp, dei): the received tag is reused as the C-tag (VID becomes
+ * exp_c_vid, PCP/DEI stay) and an S-tag with PCP = pcp / DEI = 0 is pushed;
+ * the entry's PCP/DEI never reach the frame. */
+static void check_priority_tag_provision(struct qinq_fix *f, __u16 s_vlan, __u16 c_vlan,
+                                         __u8 pcp, __u8 dei, __u16 tpid, __u16 exp_c_vid)
+{
+    struct rs_ctx ctx, out_ctx;
+    struct qinq_run_out out;
+    struct test_pkt_vlan_ipv4_tcp pkt;
+
+    fix_untag(f, 5, c_vlan, 3, 1);
+    build_ctag_pkt_tci(&pkt, 0, pcp, dei);
+    prep_ctx_prio_tag(&ctx, 5);
+    ctx.prio = 0xFF;
+    fix_run(f, &ctx, &pkt, sizeof(pkt), &out, &out_ctx);
+
+    RS_ASSERT_EQ(out.retval, XDP_DROP);
+    assert_pushed_frame(&out, &pkt, tpid, qinq_tci(pcp, 0, s_vlan), qinq_tci(pcp, dei, exp_c_vid));
+    assert_accepted_double_tag(&out_ctx, s_vlan, exp_c_vid, pcp);
+    RS_ASSERT_EQ(out_ctx.layers.l3_offset, ctx.layers.l3_offset + 4);
+    RS_ASSERT_EQ(out_ctx.layers.l4_offset, ctx.layers.l4_offset + 4);
+    RS_ASSERT_EQ(out_ctx.layers.payload_offset, ctx.layers.payload_offset + 4);
+    RS_ASSERT_EQ(out_ctx.modified, 0);
+}
+
+/* Case U frames (untagged and VID-0 priority-tagged) that are not provisioned
+ * take the default path: VLAN filter miss, frame and ctx left untouched. */
+static void check_untagged_still_drops(struct qinq_fix *f, __u32 ifindex,
+                                       const struct test_pkt_ipv4_tcp *pkt_untagged,
+                                       const struct test_pkt_vlan_ipv4_tcp *pkt_prio)
+{
+    struct rs_ctx ctx, out_ctx;
+    struct qinq_run_out out;
+
+    prep_ctx_untagged(&ctx, ifindex);
+    fix_run(f, &ctx, pkt_untagged, sizeof(*pkt_untagged), &out, &out_ctx);
+    RS_ASSERT_EQ(out.retval, XDP_DROP);
+    assert_packet_unchanged(&out, pkt_untagged, sizeof(*pkt_untagged));
+    assert_vlan_filter_drop(&out_ctx);
+    RS_ASSERT_EQ(out_ctx.layers.vlan_depth, 0);
+    RS_ASSERT_EQ(out_ctx.layers.l3_offset, UNTAG_L3_OFF);
+
+    prep_ctx_prio_tag(&ctx, ifindex);
+    fix_run(f, &ctx, pkt_prio, sizeof(*pkt_prio), &out, &out_ctx);
+    RS_ASSERT_EQ(out.retval, XDP_DROP);
+    assert_packet_unchanged(&out, pkt_prio, sizeof(*pkt_prio));
+    assert_vlan_filter_drop(&out_ctx);
+    RS_ASSERT_EQ(out_ctx.layers.vlan_depth, 0);
+    RS_ASSERT_EQ(out_ctx.layers.l3_offset, CTAG_L3_OFF);
+}
+
+/* U1: untagged IPv4 frame on a provisioned port -> double-tagged: S-tag
+ * (default 0x88A8, VID = s_vlan, PCP = the entry's PCP, DEI = 0) in front of
+ * a new 0x8100 C-tag (VID = the entry's C-VLAN, PCP/DEI = the entry's);
+ * EtherType and payload untouched, ctx records both tags and offsets +8. */
+RS_TEST(test_u1_untagged_provisioned_double_tag)
+{
+    struct qinq_fix f;
+
+    if (fix_open(&f) != 0)
+        return;
+    setup_qinq_port(&f.maps, 5, RS_VLAN_MODE_QINQ, &u_qcfg);
+    fix_member(&f, 10, 5);
+    check_untagged_provision(&f, 200, 10, 3, 1, RS_QINQ_TPID_DEFAULT, 10);
+    fix_close(&f);
+}
+
+/* U2: the frame carries no PCP/DEI, so both come from the entry, including
+ * 0/0 (the 0xFF ctx sentinel must not surface as PCP 7) and 7/1. */
+RS_TEST(test_u2_untagged_pcp_dei_from_entry)
+{
+    struct qinq_fix f;
+
+    if (fix_open(&f) != 0)
+        return;
+    setup_qinq_port(&f.maps, 5, RS_VLAN_MODE_QINQ, &u_qcfg);
+    fix_member(&f, 20, 5);
+    check_untagged_provision(&f, 200, 20, 0, 0, RS_QINQ_TPID_DEFAULT, 20);
+    check_untagged_provision(&f, 200, 20, 7, 1, RS_QINQ_TPID_DEFAULT, 20);
+    fix_close(&f);
+}
+
+/* U3: the pushed S-tag carries the per-port TPID (rs_qinq_tpid_map), and an
+ * entry of 0 means the 0x88A8 default. */
+RS_TEST(test_u3_untagged_uses_port_tpid)
+{
+    struct qinq_fix f;
+
+    if (fix_open(&f) != 0)
+        return;
+    setup_qinq_port(&f.maps, 5, RS_VLAN_MODE_QINQ, &u_qcfg);
+    fix_member(&f, 10, 5);
+
+    fix_tpid(&f, 5, RS_QINQ_TPID_9100);
+    check_untagged_provision(&f, 200, 10, 3, 1, RS_QINQ_TPID_9100, 10);
+    fix_tpid(&f, 5, RS_QINQ_TPID_9200);
+    check_untagged_provision(&f, 200, 10, 3, 1, RS_QINQ_TPID_9200, 10);
+    fix_tpid(&f, 5, 0);
+    check_untagged_provision(&f, 200, 10, 3, 1, RS_QINQ_TPID_DEFAULT, 10);
+    fix_close(&f);
+}
+
+/* U4: VID-0 priority tag on a provisioned port: received PCP/DEI are kept on
+ * the C-tag and the PCP is copied to the pushed S-tag (DEI 0); the entry's
+ * PCP/DEI (3/1) do not override them. PCP 0 stays 0, never the sentinel. */
+RS_TEST(test_u4_priority_tag_keeps_received_pcp_dei)
+{
+    struct qinq_fix f;
+
+    if (fix_open(&f) != 0)
+        return;
+    setup_qinq_port(&f.maps, 5, RS_VLAN_MODE_QINQ, &u_qcfg);
+    fix_member(&f, 10, 5);
+
+    check_priority_tag_provision(&f, 200, 10, 5, 1, RS_QINQ_TPID_DEFAULT, 10);
+    check_priority_tag_provision(&f, 200, 10, 0, 0, RS_QINQ_TPID_DEFAULT, 10);
+    check_priority_tag_provision(&f, 200, 10, 7, 0, RS_QINQ_TPID_DEFAULT, 10);
+    fix_tpid(&f, 5, RS_QINQ_TPID_9100);
+    check_priority_tag_provision(&f, 200, 10, 5, 1, RS_QINQ_TPID_9100, 10);
+    fix_close(&f);
+}
+
+/* U5: Case U is not limited to IPv4: an untagged ARP frame is provisioned the
+ * same way and its EtherType becomes the C-tag's encapsulated proto. The
+ * dispatcher leaves the l4/payload offsets at 0 for ARP; 0 stays 0. */
+RS_TEST(test_u5_untagged_arp_ethertype_preserved)
+{
+    struct qinq_fix f;
+    struct rs_ctx ctx, out_ctx;
+    struct qinq_run_out out;
+    struct test_pkt_arp pkt;
+
+    if (fix_open(&f) != 0)
+        return;
+    setup_qinq_port(&f.maps, 5, RS_VLAN_MODE_QINQ, &u_qcfg);
+    fix_member(&f, 10, 5);
+    fix_untag(&f, 5, 10, 3, 1);
+
+    build_arp_pkt(&pkt, 0x0a000001U, 0x0a000002U);
+    prep_ctx_untagged(&ctx, 5);
+    ctx.layers.eth_proto = htons(0x0806);
+    ctx.layers.ip_proto = 0;
+    ctx.layers.sport = 0;
+    ctx.layers.dport = 0;
+    ctx.layers.l4_offset = 0;
+    ctx.layers.payload_offset = 0;
+    fix_run(&f, &ctx, &pkt, sizeof(pkt), &out, &out_ctx);
+
+    RS_ASSERT_EQ(out.retval, XDP_DROP);
+    assert_provisioned_frame(&out, (const unsigned char *)&pkt, sizeof(pkt), RS_QINQ_TPID_DEFAULT,
+                             qinq_tci(3, 0, 200), qinq_tci(3, 1, 10));
+    assert_accepted_double_tag(&out_ctx, 200, 10, 3);
+    RS_ASSERT_EQ(out_ctx.layers.eth_proto, htons(0x0806));
+    RS_ASSERT_EQ(out_ctx.layers.l3_offset, UNTAG_L3_OFF + 8);
+    RS_ASSERT_EQ(out_ctx.layers.l4_offset, 0);
+    RS_ASSERT_EQ(out_ctx.layers.payload_offset, 0);
+
+    fix_close(&f);
+}
+
+/* U6: without an rs_qinq_untag_map entry, with c_vlan == 0, or with the entry
+ * on another port only, untagged and priority-tagged frames still drop as a
+ * VLAN filter miss; the provisioned port takes them. */
+RS_TEST(test_u6_no_entry_or_disabled_still_drops)
+{
+    struct qinq_fix f;
+    struct rs_ctx ctx, out_ctx;
+    struct qinq_run_out out;
+    struct test_pkt_ipv4_tcp pkt;
+    struct test_pkt_vlan_ipv4_tcp pkt_prio;
+
+    if (fix_open(&f) != 0)
+        return;
+    setup_qinq_port(&f.maps, 5, RS_VLAN_MODE_QINQ, &u_qcfg);
+    setup_qinq_port(&f.maps, 6, RS_VLAN_MODE_QINQ, &u_qcfg);
+    fix_member(&f, 10, 5);
+    fix_member_add(&f, 10, 6);
+    build_ipv4_tcp_pkt(&pkt, 0x0a000001U, 0x0a000002U, 12345, 80, 0);
+    build_ctag_pkt_tci(&pkt_prio, 0, 5, 1);
+
+    check_untagged_still_drops(&f, 5, &pkt, &pkt_prio);
+
+    fix_untag(&f, 5, 0, 3, 1);
+    check_untagged_still_drops(&f, 5, &pkt, &pkt_prio);
+
+    fix_untag(&f, 6, 10, 3, 1);
+    check_untagged_still_drops(&f, 5, &pkt, &pkt_prio);
+
+    prep_ctx_untagged(&ctx, 6);
+    fix_run(&f, &ctx, &pkt, sizeof(pkt), &out, &out_ctx);
+    RS_ASSERT_EQ(out.retval, XDP_DROP);
+    assert_provisioned_frame(&out, (const unsigned char *)&pkt, sizeof(pkt), RS_QINQ_TPID_DEFAULT,
+                             qinq_tci(3, 0, 200), qinq_tci(3, 1, 10));
+    assert_accepted_double_tag(&out_ctx, 200, 10, 3);
+    RS_ASSERT_EQ(out_ctx.ifindex, 6);
+
+    fix_close(&f);
+}
+
+/* U7: the provisioned C-VLAN is range-checked like a wire VID: below or above
+ * c_vlan_start..c_vlan_end drops (even with membership configured), inside
+ * is admitted. */
+RS_TEST(test_u7_provisioned_cvlan_outside_range_drops)
+{
+    struct qinq_fix f;
+    struct test_pkt_ipv4_tcp pkt;
+    struct test_pkt_vlan_ipv4_tcp pkt_prio;
+
+    if (fix_open(&f) != 0)
+        return;
+    setup_qinq_port(&f.maps, 5, RS_VLAN_MODE_QINQ, &u_qcfg);
+    fix_member(&f, 5, 5);
+    fix_member(&f, 10, 5);
+    fix_member(&f, 100, 5);
+    build_ipv4_tcp_pkt(&pkt, 0x0a000001U, 0x0a000002U, 12345, 80, 0);
+    build_ctag_pkt_tci(&pkt_prio, 0, 5, 1);
+
+    fix_untag(&f, 5, 5, 3, 1);
+    check_untagged_still_drops(&f, 5, &pkt, &pkt_prio);
+
+    fix_untag(&f, 5, 100, 3, 1);
+    check_untagged_still_drops(&f, 5, &pkt, &pkt_prio);
+
+    fix_untag(&f, 5, 10, 3, 1);
+    check_untagged_provision(&f, 200, 10, 3, 1, RS_QINQ_TPID_DEFAULT, 10);
+    check_priority_tag_provision(&f, 200, 10, 5, 1, RS_QINQ_TPID_DEFAULT, 10);
+
+    fix_close(&f);
+}
+
+/* U8: the provisioned VID goes through the ingress C-VLAN translation:
+ * with 10->100 the membership check is on the internal VID 100, so a port
+ * that is only a member of VLAN 10 drops, and one that is a member of 100
+ * is admitted with the inner C-tag VID rewritten to 100. */
+RS_TEST(test_u8_provisioned_cvlan_translated_membership_on_internal)
+{
+    struct qinq_fix f;
+    struct test_pkt_ipv4_tcp pkt;
+    struct test_pkt_vlan_ipv4_tcp pkt_prio;
+
+    if (fix_open(&f) != 0)
+        return;
+    setup_qinq_port(&f.maps, 5, RS_VLAN_MODE_QINQ, &u_qcfg);
+    fix_member(&f, 10, 5);
+    fix_xlate(&f, 5, 10, RS_QINQ_XLATE_INGRESS, RS_QINQ_XLATE_C, 100);
+    build_ipv4_tcp_pkt(&pkt, 0x0a000001U, 0x0a000002U, 12345, 80, 0);
+    build_ctag_pkt_tci(&pkt_prio, 0, 5, 1);
+
+    fix_untag(&f, 5, 10, 3, 1);
+    check_untagged_still_drops(&f, 5, &pkt, &pkt_prio);
+
+    fix_member(&f, 100, 5);
+    check_untagged_provision(&f, 200, 10, 3, 1, RS_QINQ_TPID_DEFAULT, 100);
+    check_priority_tag_provision(&f, 200, 10, 5, 1, RS_QINQ_TPID_DEFAULT, 100);
+
+    fix_close(&f);
+}
+
+/* U9: the C-range applies to the provisioned (wire) VID only: 5->100 drops
+ * because 5 is below the range, and 150->250 is admitted with VLAN 250
+ * configured although 250 is above the range (the mirror of B5/B6). */
+RS_TEST(test_u9_provisioned_range_checked_on_wire_vid)
+{
+    struct qinq_fix f;
+    struct test_pkt_ipv4_tcp pkt;
+    struct test_pkt_vlan_ipv4_tcp pkt_prio;
+
+    if (fix_open(&f) != 0)
+        return;
+    setup_qinq_port(&f.maps, 5, RS_VLAN_MODE_QINQ, &g3_qcfg);
+    fix_member(&f, 100, 5);
+    fix_member(&f, 250, 5);
+    build_ipv4_tcp_pkt(&pkt, 0x0a000001U, 0x0a000002U, 12345, 80, 0);
+    build_ctag_pkt_tci(&pkt_prio, 0, 5, 1);
+
+    fix_xlate(&f, 5, 5, RS_QINQ_XLATE_INGRESS, RS_QINQ_XLATE_C, 100);
+    fix_untag(&f, 5, 5, 3, 1);
+    check_untagged_still_drops(&f, 5, &pkt, &pkt_prio);
+
+    fix_xlate(&f, 5, 150, RS_QINQ_XLATE_INGRESS, RS_QINQ_XLATE_C, 250);
+    check_untagged_provision(&f, 200, 150, 3, 1, RS_QINQ_TPID_DEFAULT, 250);
+    check_priority_tag_provision(&f, 200, 150, 5, 1, RS_QINQ_TPID_DEFAULT, 250);
+
+    fix_close(&f);
+}
+
+/* U10: a 0x8100 frame whose tag is cut is not a priority tag: nothing is
+ * provisioned and the frame drops silently, like P8/A8. */
+RS_TEST(test_u10_truncated_priority_tag_not_provisioned)
+{
+    struct qinq_fix f;
+    struct rs_ctx ctx, out_ctx;
+    struct qinq_run_out out;
+    struct test_pkt_vlan_ipv4_tcp pkt;
+    __u32 len;
+
+    if (fix_open(&f) != 0)
+        return;
+    setup_qinq_port(&f.maps, 5, RS_VLAN_MODE_QINQ, &u_qcfg);
+    fix_member(&f, 10, 5);
+    fix_untag(&f, 5, 10, 3, 1);
+    build_ctag_pkt_tci(&pkt, 0, 5, 1);
+
+    for (len = sizeof(struct test_eth_hdr); len < CTAG_L3_OFF; len++) {
+        prep_ctx_single_ctag(&ctx, 5, 0);
+        fix_run(&f, &ctx, &pkt, len, &out, &out_ctx);
+        RS_ASSERT_EQ(out.retval, XDP_DROP);
+        assert_packet_unchanged(&out, &pkt, len);
+        RS_ASSERT_EQ(out_ctx.drop_reason, 0);
+        RS_ASSERT_EQ(out_ctx.error, 0);
+        RS_ASSERT_EQ(out_ctx.ingress_vlan, 0);
+        RS_ASSERT_EQ(out_ctx.layers.vlan_depth, 1);
+        RS_ASSERT_EQ(out_ctx.layers.l3_offset, CTAG_L3_OFF);
+    }
+
+    fix_close(&f);
+}
+
+/* ── G5: ingress S-VLAN translation (rs_qinq_xlate_map, INGRESS dir, kind S) ── */
+
+/* Config of the S tests: S-VLAN 300, customer range 10..199. */
+static const struct rs_qinq_config s_qcfg = { .s_vlan = 300, .c_vlan_start = 10, .c_vlan_end = 199, .pad = 0 };
+
+/* Case A frame with wire S-VLAN 500 (PCP 6 / DEI 1) over C-VLAN 50 (PCP 2 /
+ * DEI 0) on port 5. */
+static void build_wire_s500_pkt(struct test_pkt_qinq_ipv4_tcp *pkt, __u16 tpid, __u16 c_vlan)
+{
+    build_qinq_pkt_tci(pkt, tpid, 500, 6, 1, c_vlan, 2, 0);
+}
+
+/* S1: Case A with an INGRESS/S entry 500 -> 300: the outer VID is rewritten
+ * in place to the port's s_vlan with its PCP/DEI kept; everything else is
+ * byte-identical and the ctx records the internal S-VLAN. */
+RS_TEST(test_s1_case_a_svlan_translated_rewrites_outer_vid)
+{
+    struct qinq_fix f;
+    struct rs_ctx ctx, out_ctx;
+    struct qinq_run_out out;
+    struct test_pkt_qinq_ipv4_tcp pkt;
+
+    if (fix_open(&f) != 0)
+        return;
+    setup_qinq_port(&f.maps, 5, RS_VLAN_MODE_QINQ, &s_qcfg);
+    fix_member(&f, 50, 5);
+    fix_xlate(&f, 5, 500, RS_QINQ_XLATE_INGRESS, RS_QINQ_XLATE_S, 300);
+
+    build_wire_s500_pkt(&pkt, 0x88A8, 50);
+    prep_ctx_double_tag(&ctx, 5, 500, 50);
+    ctx.prio = 0xFF;
+    fix_run(&f, &ctx, &pkt, sizeof(pkt), &out, &out_ctx);
+
+    RS_ASSERT_EQ(out.retval, XDP_DROP);
+    RS_ASSERT_EQ(out.data_size_out, (__u32)sizeof(pkt));
+    RS_ASSERT(memcmp(out.data, &pkt, 14) == 0);
+    RS_ASSERT_EQ(rd_be16(out.data + 14), qinq_tci(6, 1, 300));
+    RS_ASSERT(memcmp(out.data + 16, (const unsigned char *)&pkt + 16, sizeof(pkt) - 16) == 0);
+    assert_accepted_double_tag(&out_ctx, 300, 50, 6);
+    RS_ASSERT_EQ(out_ctx.layers.l3_offset, ctx.layers.l3_offset);
+    RS_ASSERT_EQ(out_ctx.layers.l4_offset, ctx.layers.l4_offset);
+    RS_ASSERT_EQ(out_ctx.modified, 0);
+
+    /* Same translation under a configured 0x9100 S-TPID. */
+    fix_tpid(&f, 5, RS_QINQ_TPID_9100);
+    build_wire_s500_pkt(&pkt, RS_QINQ_TPID_9100, 50);
+    prep_ctx_double_tag(&ctx, 5, 500, 50);
+    fix_run(&f, &ctx, &pkt, sizeof(pkt), &out, &out_ctx);
+    RS_ASSERT_EQ(out.retval, XDP_DROP);
+    RS_ASSERT_EQ(rd_be16(out.data + 12), RS_QINQ_TPID_9100);
+    RS_ASSERT_EQ(rd_be16(out.data + 14), qinq_tci(6, 1, 300));
+    assert_accepted_double_tag(&out_ctx, 300, 50, 6);
+
+    fix_close(&f);
+}
+
+/* S2: wire S-VLAN 500 on a port with s_vlan 300 drops without an S entry,
+ * with an S entry to a different internal VID, and - with the right S entry
+ * - when the C-VLAN fails its own range or membership check. */
+RS_TEST(test_s2_case_a_svlan_mismatch_drops)
+{
+    struct qinq_fix f;
+    struct rs_ctx ctx, out_ctx;
+    struct qinq_run_out out;
+    struct test_pkt_qinq_ipv4_tcp pkt;
+
+    if (fix_open(&f) != 0)
+        return;
+    setup_qinq_port(&f.maps, 5, RS_VLAN_MODE_QINQ, &s_qcfg);
+    fix_member(&f, 50, 5);
+
+    build_wire_s500_pkt(&pkt, 0x88A8, 50);
+    prep_ctx_double_tag(&ctx, 5, 500, 50);
+
+    fix_run(&f, &ctx, &pkt, sizeof(pkt), &out, &out_ctx);
+    RS_ASSERT_EQ(out.retval, XDP_DROP);
+    assert_packet_unchanged(&out, &pkt, sizeof(pkt));
+    assert_vlan_filter_drop(&out_ctx);
+
+    fix_xlate(&f, 5, 500, RS_QINQ_XLATE_INGRESS, RS_QINQ_XLATE_S, 400);
+    fix_run(&f, &ctx, &pkt, sizeof(pkt), &out, &out_ctx);
+    RS_ASSERT_EQ(out.retval, XDP_DROP);
+    assert_packet_unchanged(&out, &pkt, sizeof(pkt));
+    assert_vlan_filter_drop(&out_ctx);
+
+    fix_xlate(&f, 5, 500, RS_QINQ_XLATE_INGRESS, RS_QINQ_XLATE_S, 300);
+
+    build_wire_s500_pkt(&pkt, 0x88A8, 5);
+    prep_ctx_double_tag(&ctx, 5, 500, 5);
+    fix_run(&f, &ctx, &pkt, sizeof(pkt), &out, &out_ctx);
+    RS_ASSERT_EQ(out.retval, XDP_DROP);
+    assert_packet_unchanged(&out, &pkt, sizeof(pkt));
+    assert_vlan_filter_drop(&out_ctx);
+
+    build_wire_s500_pkt(&pkt, 0x88A8, 60);
+    prep_ctx_double_tag(&ctx, 5, 500, 60);
+    fix_run(&f, &ctx, &pkt, sizeof(pkt), &out, &out_ctx);
+    RS_ASSERT_EQ(out.retval, XDP_DROP);
+    assert_packet_unchanged(&out, &pkt, sizeof(pkt));
+    assert_vlan_filter_drop(&out_ctx);
+
+    fix_close(&f);
+}
+
+/* S3: the S lookup is keyed on ifindex, dir and kind: an EGRESS entry for
+ * this port, an INGRESS entry of kind C and an entry of another port never
+ * translate the wire S-VLAN; the matching INGRESS/S entry does. */
+RS_TEST(test_s3_svlan_xlate_keyed_on_kind_dir_port)
+{
+    struct qinq_fix f;
+    struct rs_ctx ctx, out_ctx;
+    struct qinq_run_out out;
+    struct test_pkt_qinq_ipv4_tcp pkt;
+
+    if (fix_open(&f) != 0)
+        return;
+    setup_qinq_port(&f.maps, 5, RS_VLAN_MODE_QINQ, &s_qcfg);
+    setup_qinq_port(&f.maps, 6, RS_VLAN_MODE_QINQ, &s_qcfg);
+    fix_member(&f, 50, 5);
+    fix_member_add(&f, 50, 6);
+    build_wire_s500_pkt(&pkt, 0x88A8, 50);
+
+    prep_ctx_double_tag(&ctx, 5, 500, 50);
+
+    fix_xlate(&f, 5, 500, RS_QINQ_XLATE_EGRESS, RS_QINQ_XLATE_S, 300);
+    fix_run(&f, &ctx, &pkt, sizeof(pkt), &out, &out_ctx);
+    RS_ASSERT_EQ(out.retval, XDP_DROP);
+    assert_packet_unchanged(&out, &pkt, sizeof(pkt));
+    assert_vlan_filter_drop(&out_ctx);
+
+    fix_xlate(&f, 5, 500, RS_QINQ_XLATE_INGRESS, RS_QINQ_XLATE_C, 300);
+    fix_run(&f, &ctx, &pkt, sizeof(pkt), &out, &out_ctx);
+    RS_ASSERT_EQ(out.retval, XDP_DROP);
+    assert_packet_unchanged(&out, &pkt, sizeof(pkt));
+    assert_vlan_filter_drop(&out_ctx);
+
+    fix_xlate(&f, 6, 500, RS_QINQ_XLATE_INGRESS, RS_QINQ_XLATE_S, 300);
+    fix_run(&f, &ctx, &pkt, sizeof(pkt), &out, &out_ctx);
+    RS_ASSERT_EQ(out.retval, XDP_DROP);
+    assert_packet_unchanged(&out, &pkt, sizeof(pkt));
+    assert_vlan_filter_drop(&out_ctx);
+
+    fix_xlate(&f, 5, 500, RS_QINQ_XLATE_INGRESS, RS_QINQ_XLATE_S, 300);
+    fix_run(&f, &ctx, &pkt, sizeof(pkt), &out, &out_ctx);
+    RS_ASSERT_EQ(out.retval, XDP_DROP);
+    RS_ASSERT_EQ(rd_be16(out.data + 14), qinq_tci(6, 1, 300));
+    assert_accepted_double_tag(&out_ctx, 300, 50, 6);
+    RS_ASSERT_EQ(out_ctx.ifindex, 5);
+
+    prep_ctx_double_tag(&ctx, 6, 500, 50);
+    fix_run(&f, &ctx, &pkt, sizeof(pkt), &out, &out_ctx);
+    RS_ASSERT_EQ(out.retval, XDP_DROP);
+    RS_ASSERT_EQ(rd_be16(out.data + 14), qinq_tci(6, 1, 300));
+    assert_accepted_double_tag(&out_ctx, 300, 50, 6);
+    RS_ASSERT_EQ(out_ctx.ifindex, 6);
+
+    fix_close(&f);
+}
+
+/* S4: S and C translations compose: 500 -> 300 on the outer and 50 -> 60 on
+ * the inner tag, each rewritten in place with its PCP/DEI kept. */
+RS_TEST(test_s4_case_a_svlan_and_cvlan_translated_together)
+{
+    struct qinq_fix f;
+    struct rs_ctx ctx, out_ctx;
+    struct qinq_run_out out;
+    struct test_pkt_qinq_ipv4_tcp pkt;
+
+    if (fix_open(&f) != 0)
+        return;
+    setup_qinq_port(&f.maps, 5, RS_VLAN_MODE_QINQ, &s_qcfg);
+    fix_member(&f, 60, 5);
+    fix_xlate(&f, 5, 500, RS_QINQ_XLATE_INGRESS, RS_QINQ_XLATE_S, 300);
+    fix_xlate(&f, 5, 50, RS_QINQ_XLATE_INGRESS, RS_QINQ_XLATE_C, 60);
+
+    build_wire_s500_pkt(&pkt, 0x88A8, 50);
+    prep_ctx_double_tag(&ctx, 5, 500, 50);
+    fix_run(&f, &ctx, &pkt, sizeof(pkt), &out, &out_ctx);
+
+    RS_ASSERT_EQ(out.retval, XDP_DROP);
+    RS_ASSERT_EQ(out.data_size_out, (__u32)sizeof(pkt));
+    RS_ASSERT(memcmp(out.data, &pkt, 14) == 0);
+    RS_ASSERT_EQ(rd_be16(out.data + 14), qinq_tci(6, 1, 300));
+    RS_ASSERT_EQ(rd_be16(out.data + 16), 0x8100);
+    RS_ASSERT_EQ(rd_be16(out.data + 18), qinq_tci(2, 0, 60));
+    RS_ASSERT(memcmp(out.data + 20, (const unsigned char *)&pkt + 20, sizeof(pkt) - 20) == 0);
+    assert_accepted_double_tag(&out_ctx, 300, 60, 6);
+    RS_ASSERT_EQ(out_ctx.layers.l3_offset, ctx.layers.l3_offset);
+
+    fix_close(&f);
+}
+
+/* S5: Cases B and U push cfg->s_vlan directly: INGRESS/S entries keyed by
+ * the pushed VID or by the customer VID never touch the pushed tags, and a
+ * kind S entry is not applied to a C-tag either. */
+RS_TEST(test_s5_case_b_pushes_configured_svlan_ignores_s_entries)
+{
+    struct qinq_fix f;
+    struct rs_ctx ctx, out_ctx;
+    struct qinq_run_out out;
+    struct test_pkt_vlan_ipv4_tcp pkt;
+
+    if (fix_open(&f) != 0)
+        return;
+    setup_qinq_port(&f.maps, 5, RS_VLAN_MODE_QINQ, &s_qcfg);
+    fix_member(&f, 50, 5);
+    fix_xlate(&f, 5, 300, RS_QINQ_XLATE_INGRESS, RS_QINQ_XLATE_S, 999);
+    fix_xlate(&f, 5, 50, RS_QINQ_XLATE_INGRESS, RS_QINQ_XLATE_S, 999);
+
+    build_ctag_pkt_tci(&pkt, 50, 3, 1);
+    prep_ctx_single_ctag(&ctx, 5, 50);
+    ctx.prio = 0xFF;
+    fix_run(&f, &ctx, &pkt, sizeof(pkt), &out, &out_ctx);
+
+    RS_ASSERT_EQ(out.retval, XDP_DROP);
+    assert_pushed_frame(&out, &pkt, 0x88A8, qinq_tci(3, 0, 300), qinq_tci(3, 1, 50));
+    assert_accepted_double_tag(&out_ctx, 300, 50, 3);
+
+    fix_close(&f);
+}
+
+RS_TEST(test_s6_untagged_provision_ignores_s_entries)
+{
+    struct qinq_fix f;
+
+    if (fix_open(&f) != 0)
+        return;
+    setup_qinq_port(&f.maps, 5, RS_VLAN_MODE_QINQ, &u_qcfg);
+    fix_member(&f, 10, 5);
+    fix_xlate(&f, 5, 200, RS_QINQ_XLATE_INGRESS, RS_QINQ_XLATE_S, 999);
+    fix_xlate(&f, 5, 10, RS_QINQ_XLATE_INGRESS, RS_QINQ_XLATE_S, 999);
+
+    check_untagged_provision(&f, 200, 10, 3, 1, RS_QINQ_TPID_DEFAULT, 10);
+
+    fix_close(&f);
+}
+
+/* S7: an S entry to a VID no port can use as S-VLAN (0, 4095) fails closed:
+ * it can never equal cfg->s_vlan, so the frame is dropped. */
+RS_TEST(test_s7_bogus_svlan_translation_drops)
+{
+    struct qinq_fix f;
+    struct rs_ctx ctx, out_ctx;
+    struct qinq_run_out out;
+    struct test_pkt_qinq_ipv4_tcp pkt;
+
+    if (fix_open(&f) != 0)
+        return;
+    setup_qinq_port(&f.maps, 5, RS_VLAN_MODE_QINQ, &s_qcfg);
+    fix_member(&f, 50, 5);
+    build_wire_s500_pkt(&pkt, 0x88A8, 50);
+    prep_ctx_double_tag(&ctx, 5, 500, 50);
+
+    fix_xlate(&f, 5, 500, RS_QINQ_XLATE_INGRESS, RS_QINQ_XLATE_S, 0);
+    fix_run(&f, &ctx, &pkt, sizeof(pkt), &out, &out_ctx);
+    RS_ASSERT_EQ(out.retval, XDP_DROP);
+    assert_packet_unchanged(&out, &pkt, sizeof(pkt));
+    assert_vlan_filter_drop(&out_ctx);
+
+    fix_xlate(&f, 5, 500, RS_QINQ_XLATE_INGRESS, RS_QINQ_XLATE_S, 4095);
+    fix_run(&f, &ctx, &pkt, sizeof(pkt), &out, &out_ctx);
+    RS_ASSERT_EQ(out.retval, XDP_DROP);
+    assert_packet_unchanged(&out, &pkt, sizeof(pkt));
+    assert_vlan_filter_drop(&out_ctx);
+
+    fix_close(&f);
+}
+
 RS_TEST_SUITE_BEGIN()
     ;
     if (argc < 2) {
@@ -2127,5 +2788,22 @@ RS_TEST_SUITE_BEGIN()
     RS_RUN_TEST(test_b8_bogus_new_vid_drops);
     RS_RUN_TEST(test_c1_case_a_outer_prio_ecn_kept);
     RS_RUN_TEST(test_c2_case_b_c_prio_to_s_prio_ecn_kept);
+    RS_RUN_TEST(test_u1_untagged_provisioned_double_tag);
+    RS_RUN_TEST(test_u2_untagged_pcp_dei_from_entry);
+    RS_RUN_TEST(test_u3_untagged_uses_port_tpid);
+    RS_RUN_TEST(test_u4_priority_tag_keeps_received_pcp_dei);
+    RS_RUN_TEST(test_u5_untagged_arp_ethertype_preserved);
+    RS_RUN_TEST(test_u6_no_entry_or_disabled_still_drops);
+    RS_RUN_TEST(test_u7_provisioned_cvlan_outside_range_drops);
+    RS_RUN_TEST(test_u8_provisioned_cvlan_translated_membership_on_internal);
+    RS_RUN_TEST(test_u9_provisioned_range_checked_on_wire_vid);
+    RS_RUN_TEST(test_u10_truncated_priority_tag_not_provisioned);
+    RS_RUN_TEST(test_s1_case_a_svlan_translated_rewrites_outer_vid);
+    RS_RUN_TEST(test_s2_case_a_svlan_mismatch_drops);
+    RS_RUN_TEST(test_s3_svlan_xlate_keyed_on_kind_dir_port);
+    RS_RUN_TEST(test_s4_case_a_svlan_and_cvlan_translated_together);
+    RS_RUN_TEST(test_s5_case_b_pushes_configured_svlan_ignores_s_entries);
+    RS_RUN_TEST(test_s6_untagged_provision_ignores_s_entries);
+    RS_RUN_TEST(test_s7_bogus_svlan_translation_drops);
 
 RS_TEST_SUITE_END()

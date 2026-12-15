@@ -1,8 +1,12 @@
 #!/bin/bash
-# Smoke test for the QinQ commands of rsvlanctl (G3):
+# Smoke test for the QinQ commands of rsvlanctl (G3 + G5):
 #
-#   set-qinq <if> --s-vlan N --c-vlan-range A-B [--outer-tpid T]   (T kept when omitted)
-#   show-qinq, set-qinq-map, del-qinq-map, show-qinq-map, del-qinq
+#   set-qinq <if> --s-vlan N --c-vlan-range A-B [--outer-tpid T]
+#            [--untagged-c-vlan V [--untagged-pcp P] [--untagged-dei D]]
+#            (T and the untagged provisioning kept when omitted)
+#   show-qinq (incl. the untagged columns),
+#   set-qinq-map / del-qinq-map <if> <ingress|egress> <from> [<to>] [--kind c|s]
+#   show-qinq-map (Kind column), del-qinq (also removes untagged + S entries)
 #
 # Isolation
 # --------
@@ -80,6 +84,10 @@ expect_fail() {
 }
 out_has()  { check "$(matches "$1" "$OUT")" "  stdout matches '$1'"; }
 err_has()  { check "$(matches "$1" "$ERR")" "  stderr matches '$1'"; }
+out_lacks() {   # the inverse of out_has: stdout must NOT match
+    if [ "$(matches "$1" "$OUT")" = "1" ]; then got=0; else got=1; fi
+    check "$got" "  stdout has no '$1'"
+}
 
 # Map contents.  Lookups go by pin path: kernel map names are cut at 15
 # characters (rs_port_config_map -> rs_port_config_), so "map show name" would
@@ -158,10 +166,10 @@ echo "[INFO] veth $IF ifindex=$IFIDX"
 if ! bpftool prog load "$OBJ" "$PROG_PIN" type xdp >"$OUT" 2>"$ERR"; then
     die_env "bpftool could not load $OBJ: $(tr '\n' ' ' <"$ERR")"
 fi
-for m in rs_qinq_config_map rs_qinq_tpid_map rs_qinq_xlate_map rs_port_config_map; do
+for m in rs_qinq_config_map rs_qinq_tpid_map rs_qinq_xlate_map rs_port_config_map rs_qinq_untag_map; do
     [ -e "/sys/fs/bpf/$m" ] || die_env "map $m was not pinned by the load"
 done
-check 1 "qinq.bpf.o maps pinned into the private bpffs"
+check 1 "qinq.bpf.o maps (incl. rs_qinq_untag_map, ABI 2.3) pinned into the private bpffs"
 
 # set-qinq requires the port in rs_port_config_map: a minimal entry
 # (ifindex, enabled=1, mgmt_type=1, vlan_mode=off) sized to the map's value.
@@ -239,6 +247,160 @@ out_has     "0x9200"
 out_has     "Total QinQ ports: 1"
 
 echo
+echo "=== set-qinq: --untagged-c-vlan / --untagged-pcp / --untagged-dei ==="
+XL_IN_500='{ "ifindex": '"$IFIDX"', "vid": 500, "dir": 0, "kind": 0 }'
+XL_S_IN_500='{ "ifindex": '"$IFIDX"', "vid": 500, "dir": 0, "kind": 1 }'
+XL_S_OUT_300='{ "ifindex": '"$IFIDX"', "vid": 300, "dir": 1, "kind": 1 }'
+UNTAG_10_3_1='{ "c_vlan": 10, "pcp": 3, "dei": 1, "reserved": 0 }'
+CFG_300_10_99='{ "s_vlan": 300, "c_vlan_start": 10, "c_vlan_end": 99, "pad": 0 }'
+
+map_count_is rs_qinq_untag_map 0 "no untagged provisioning before it is configured"
+expect_ok   "show-qinq before provisioning: untag columns show disabled" show-qinq
+out_has     "Untag C-VLAN +PCP +DEI"
+out_has     "^$IF +$IFIDX +300 +10-99 +0x9200 +disabled +- +- *\$"
+
+expect_ok   "set-qinq with --untagged-c-vlan 10 --untagged-pcp 3 --untagged-dei 1" \
+            set-qinq "$IF" --s-vlan 300 --c-vlan-range 10-99 --untagged-c-vlan 10 --untagged-pcp 3 --untagged-dei 1
+out_has     "untagged C-VLAN=10 \(pcp=3 dei=1\)"
+map_entry_is rs_qinq_untag_map "$IFIDX" "$UNTAG_10_3_1" \
+             "rs_qinq_untag_map[$IF] = {c_vlan 10, pcp 3, dei 1}"
+map_entry_is rs_qinq_config_map "$IFIDX" "$CFG_300_10_99" "rs_qinq_config_map[$IF] = {s_vlan 300, c_vlan 10..99}"
+map_entry_is rs_qinq_tpid_map "$IFIDX" '{ "outer_tpid": 37376, "reserved": 0 }' \
+             "rs_qinq_tpid_map[$IF] still 0x9200"
+
+expect_ok   "show-qinq lists the untagged C-VLAN / PCP / DEI" show-qinq
+out_has     "^$IF +$IFIDX +300 +10-99 +0x9200 +10 +3 +1 *\$"
+
+expect_ok   "set-qinq without --untagged-* keeps the provisioning" \
+            set-qinq "$IF" --s-vlan 300 --c-vlan-range 10-99
+out_has     "outer TPID=0x9200"
+out_lacks   "untagged"
+map_entry_is rs_qinq_untag_map "$IFIDX" "$UNTAG_10_3_1" "rs_qinq_untag_map[$IF] entry kept"
+
+expect_ok   "untagged flags in any order, --untagged-dei 1 --untagged-pcp 5" \
+            set-qinq "$IF" --untagged-dei 1 --s-vlan 300 --untagged-c-vlan 10 --c-vlan-range 10-99 --untagged-pcp 5
+out_has     "untagged C-VLAN=10 \(pcp=5 dei=1\)"
+map_entry_is rs_qinq_untag_map "$IFIDX" '{ "c_vlan": 10, "pcp": 5, "dei": 1, "reserved": 0 }' \
+             "rs_qinq_untag_map[$IF] = {c_vlan 10, pcp 5, dei 1}"
+
+expect_ok   "--untagged-c-vlan alone: pcp/dei default to 0" \
+            set-qinq "$IF" --s-vlan 300 --c-vlan-range 10-99 --untagged-c-vlan 20
+out_has     "untagged C-VLAN=20 \(pcp=0 dei=0\)"
+map_entry_is rs_qinq_untag_map "$IFIDX" '{ "c_vlan": 20, "pcp": 0, "dei": 0, "reserved": 0 }' \
+             "rs_qinq_untag_map[$IF] = {c_vlan 20, pcp 0, dei 0}"
+
+expect_fail "--untagged-c-vlan 100 outside --c-vlan-range 10-99 rejected" \
+            set-qinq "$IF" --s-vlan 300 --c-vlan-range 10-99 --untagged-c-vlan 100
+err_has     "outside the C-VLAN range"
+expect_fail "--untagged-c-vlan 4095 rejected" \
+            set-qinq "$IF" --s-vlan 300 --c-vlan-range 10-99 --untagged-c-vlan 4095
+expect_fail "--untagged-c-vlan garbage rejected" \
+            set-qinq "$IF" --s-vlan 300 --c-vlan-range 10-99 --untagged-c-vlan abc
+expect_fail "--untagged-pcp 8 rejected" \
+            set-qinq "$IF" --s-vlan 300 --c-vlan-range 10-99 --untagged-c-vlan 10 --untagged-pcp 8
+expect_fail "--untagged-dei 2 rejected" \
+            set-qinq "$IF" --s-vlan 300 --c-vlan-range 10-99 --untagged-c-vlan 10 --untagged-dei 2
+expect_fail "--untagged-pcp without --untagged-c-vlan rejected" \
+            set-qinq "$IF" --s-vlan 300 --c-vlan-range 10-99 --untagged-pcp 3
+err_has     "need --untagged-c-vlan"
+expect_fail "--untagged-dei without --untagged-c-vlan rejected" \
+            set-qinq "$IF" --s-vlan 300 --c-vlan-range 10-99 --untagged-dei 1
+expect_fail "--untagged-c-vlan given twice rejected" \
+            set-qinq "$IF" --s-vlan 300 --c-vlan-range 10-99 --untagged-c-vlan 10 --untagged-c-vlan 20
+map_entry_is rs_qinq_untag_map "$IFIDX" '{ "c_vlan": 20, "pcp": 0, "dei": 0, "reserved": 0 }' \
+             "rejected set-qinq calls leave the provisioning untouched"
+map_entry_is rs_qinq_config_map "$IFIDX" "$CFG_300_10_99" \
+             "rejected set-qinq calls leave the QinQ config untouched"
+
+expect_ok   "--untagged-c-vlan 0 disables provisioning" \
+            set-qinq "$IF" --s-vlan 300 --c-vlan-range 10-99 --untagged-c-vlan 0
+out_has     "untagged provisioning disabled"
+map_count_is rs_qinq_untag_map 0 "the untag entry is removed"
+expect_ok   "show-qinq after disabling" show-qinq
+out_has     "^$IF +$IFIDX +300 +10-99 +0x9200 +disabled +- +- *\$"
+expect_ok   "--untagged-c-vlan 0 on a port without provisioning succeeds" \
+            set-qinq "$IF" --s-vlan 300 --c-vlan-range 10-99 --untagged-c-vlan 0
+out_has     "untagged provisioning disabled"
+map_count_is rs_qinq_untag_map 0 "still no untag entry"
+
+echo
+echo "=== set-qinq-map --kind s / show-qinq-map / del-qinq-map --kind s ==="
+expect_ok   "set-qinq-map ingress 500 -> 300 --kind s" set-qinq-map "$IF" ingress 500 300 --kind s
+out_has     "Configured QinQ ingress S-VLAN translation on $IF"
+out_has     "500 -> 300"
+expect_ok   "set-qinq-map egress 300 -> 500 --kind=s" set-qinq-map "$IF" egress 300 500 --kind=s
+out_has     "Configured QinQ egress S-VLAN translation on $IF"
+out_has     "300 -> 500"
+map_count_is rs_qinq_xlate_map 2 "two S entries"
+map_entry_is rs_qinq_xlate_map "$XL_S_IN_500" '{ "new_vid": 300, "reserved": 0 }' \
+             "{ifindex, vid 500, ingress, S} -> 300"
+map_entry_is rs_qinq_xlate_map "$XL_S_OUT_300" '{ "new_vid": 500, "reserved": 0 }' \
+             "{ifindex, vid 300, egress, S} -> 500"
+
+expect_ok   "set-qinq-map ingress 500 -> 100 (kind c by default) next to the S entry" \
+            set-qinq-map "$IF" ingress 500 100
+out_has     "Configured QinQ ingress C-VLAN translation on $IF"
+map_count_is rs_qinq_xlate_map 3 "C and S entries for the same (dir, from) coexist"
+map_entry_is rs_qinq_xlate_map "$XL_IN_500" '{ "new_vid": 100, "reserved": 0 }' \
+             "{ifindex, vid 500, ingress, C} -> 100"
+map_entry_is rs_qinq_xlate_map "$XL_S_IN_500" '{ "new_vid": 300, "reserved": 0 }' \
+             "the S entry is untouched by the C entry"
+
+expect_ok   "show-qinq-map has a Kind column" show-qinq-map
+out_has     "QinQ VLAN Translation Entries"
+out_has     "Dir +Kind +From +To"
+out_has     "^$IF +$IFIDX +ingress +s +500 +300\$"
+out_has     "^$IF +$IFIDX +egress +s +300 +500\$"
+out_has     "^$IF +$IFIDX +ingress +c +500 +100\$"
+out_has     "Total entries: 3"
+expect_ok   "show-qinq-map $IF" show-qinq-map "$IF"
+out_has     "Total entries: 3"
+
+expect_fail "S ingress entry not translating to the port's S-VLAN rejected" \
+            set-qinq-map "$IF" ingress 500 400 --kind s
+err_has     "does not translate to the port's S-VLAN 300"
+expect_fail "S egress entry not translating from the port's S-VLAN rejected" \
+            set-qinq-map "$IF" egress 400 500 --kind s
+err_has     "does not translate from the port's S-VLAN 300"
+map_entry_is rs_qinq_xlate_map "$XL_S_IN_500" '{ "new_vid": 300, "reserved": 0 }' \
+             "the rejected S entries overwrite nothing"
+expect_fail "--kind x rejected" set-qinq-map "$IF" ingress 500 300 --kind x
+err_has     "Invalid --kind value"
+expect_fail "an unknown option after the positional arguments rejected" \
+            set-qinq-map "$IF" ingress 500 300 --type s
+expect_fail "set-qinq-map --kind s with from == to rejected" set-qinq-map "$IF" ingress 300 300 --kind s
+expect_fail "set-qinq-map --kind s with VID 0 rejected" set-qinq-map "$IF" egress 0 500 --kind s
+expect_fail "set-qinq-map --kind=s with VID 4095 rejected" set-qinq-map "$IF" ingress 4095 300 --kind=s
+expect_fail "set-qinq-map --kind s with a bad direction rejected" set-qinq-map "$IF" sideways 500 300 --kind s
+expect_fail "set-qinq-map --kind s for an unknown interface rejected" \
+            set-qinq-map nosuchif0 ingress 500 300 --kind s
+map_count_is rs_qinq_xlate_map 3 "rejected set-qinq-map calls add nothing"
+
+expect_ok   "del-qinq-map ingress 500 --kind s removes only the S entry" del-qinq-map "$IF" ingress 500 --kind s
+out_has     "Deleted QinQ ingress S-VLAN translation 500 on $IF"
+map_count_is rs_qinq_xlate_map 2 "one entry gone"
+map_entry_is rs_qinq_xlate_map "$XL_IN_500" '{ "new_vid": 100, "reserved": 0 }' \
+             "the C entry for the same (dir, from) survives"
+expect_fail "del-qinq-map ingress 500 --kind s again: no S entry left" del-qinq-map "$IF" ingress 500 --kind s
+err_has     "No QinQ ingress S-VLAN translation 500"
+map_count_is rs_qinq_xlate_map 2 "nothing removed by the failed delete"
+expect_ok   "del-qinq-map egress 300 --kind=s" del-qinq-map "$IF" egress 300 --kind=s
+out_has     "Deleted QinQ egress S-VLAN translation 300 on $IF"
+map_count_is rs_qinq_xlate_map 1 "only the C entry is left"
+
+expect_ok   "set-qinq-map ingress 500 -> 300 --kind s again (for the both-kinds delete)" \
+            set-qinq-map "$IF" ingress 500 300 --kind s
+map_count_is rs_qinq_xlate_map 2 "a C and an S entry for ingress 500"
+expect_ok   "del-qinq-map ingress 500 without --kind deletes the C and the S entry" del-qinq-map "$IF" ingress 500
+out_has     "Deleted QinQ ingress C-VLAN translation 500 on $IF"
+out_has     "Deleted QinQ ingress S-VLAN translation 500 on $IF"
+map_count_is rs_qinq_xlate_map 0 "both entries removed"
+expect_fail "del-qinq-map of a missing entry rejected" del-qinq-map "$IF" ingress 500
+err_has     "No QinQ ingress C-VLAN or S-VLAN translation 500"
+expect_fail "del-qinq-map with a bad --kind rejected" del-qinq-map "$IF" ingress 500 --kind z
+
+
+echo
 echo "=== set-qinq-map / show-qinq-map ==="
 expect_ok   "set-qinq-map ingress 10 -> 100" set-qinq-map "$IF" ingress 10 100
 out_has     "10 -> 100"
@@ -274,9 +436,16 @@ expect_ok   "set-qinq-map ingress 10 -> 100 (again, for del-qinq)" set-qinq-map 
 
 echo
 echo "=== del-qinq ==="
+expect_ok   "set-qinq-map ingress 500 -> 300 --kind s (for del-qinq)" set-qinq-map "$IF" ingress 500 300 --kind s
+expect_ok   "set-qinq --untagged-c-vlan 10 (for del-qinq)" \
+            set-qinq "$IF" --s-vlan 300 --c-vlan-range 10-99 --untagged-c-vlan 10 --untagged-pcp 3 --untagged-dei 1
+map_count_is rs_qinq_xlate_map 3 "2 C-VLAN + 1 S-VLAN entries before del-qinq"
+map_count_is rs_qinq_untag_map 1 "untagged provisioning present before del-qinq"
 expect_ok   "del-qinq" del-qinq "$IF"
 out_has     "2 C-VLAN translation entries"
-map_count_is rs_qinq_xlate_map 0 "the port's translation entries are removed"
+out_has     "2 C-VLAN translation entries, 1 S-VLAN translation entries, untagged provisioning disabled)"
+map_count_is rs_qinq_xlate_map 0 "the port's C-VLAN and S-VLAN translation entries are removed"
+map_count_is rs_qinq_untag_map 0 "the port's untagged provisioning is removed"
 map_count_is rs_qinq_tpid_map 0 "the port's TPID entry is removed"
 map_count_is rs_qinq_config_map 0 "the port's QinQ config is removed"
 map_port_field_is vlan_mode 0 "port vlan_mode reset to off"
@@ -284,7 +453,16 @@ expect_ok   "show-qinq after del-qinq" show-qinq
 out_has     "No QinQ ports configured"
 expect_ok   "show-qinq-map after del-qinq" show-qinq-map
 out_has     "No QinQ C-VLAN translation entries"
+out_has     "and no S-VLAN entries"
 expect_fail "del-qinq of a port without QinQ config rejected" del-qinq "$IF"
+
+expect_ok   "set-qinq-map --kind s without a QinQ config is accepted with a warning" \
+            set-qinq-map "$IF" ingress 500 300 --kind s
+err_has     "No QinQ config for $IF"
+map_entry_is rs_qinq_xlate_map "$XL_S_IN_500" '{ "new_vid": 300, "reserved": 0 }' \
+             "the S entry is stored although it could not be checked"
+expect_ok   "del-qinq-map --kind s removes it again" del-qinq-map "$IF" ingress 500 --kind s
+map_count_is rs_qinq_xlate_map 0 "translation map empty at the end"
 
 echo
 echo "========================================="
