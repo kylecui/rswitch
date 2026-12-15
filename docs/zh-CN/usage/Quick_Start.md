@@ -98,6 +98,6 @@ sudo ./scripts/unpin_maps.sh
 ## 后续步骤
 
 - [如何使用](How_To_Use.md) — 全面的使用指南
-- [场景Profile](Scenario_Profiles.md) — 所有可用profile的说明
+- [场景Profile](../../usage/Scenario_Profiles.md) — 所有可用profile的说明
 - [CLI参考](CLI_Reference.md) — CLI工具命令
 - [故障排除](Troubleshooting.md) — 常见问题及解决方案

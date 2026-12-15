@@ -269,4 +269,4 @@ RS_DEPENDS_ON("dispatcher");         // 可选：声明依赖
 
 ---
 
-*另见：[ABI稳定性策略](ABI_POLICY.md) · [SDK快速开始](../../sdk/docs/SDK_Quick_Start.md) · [SDK迁移指南](../../sdk/docs/SDK_Migration_Guide.md)*
+*另见：[ABI稳定性策略](ABI_POLICY.md) · [SDK快速开始](../../../sdk/docs/SDK_Quick_Start.md) · [SDK迁移指南](../../../sdk/docs/SDK_Migration_Guide.md)*

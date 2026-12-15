@@ -258,4 +258,4 @@ rswitch/
 - [快速入门](../../usage/Quick_Start.md) — 5分钟内运行
 - [NIC配置](NIC_Configuration.md) — 特定硬件设置
 - [配置](Configuration.md) — YAML profile参考
-- [Systemd集成](Systemd_Integration.md) — 生产服务设置
+- [Systemd集成](../../deployment/Systemd_Integration.md) — 生产服务设置
