@@ -62,7 +62,7 @@
 #define RS_ABI_VERSION_MAJOR 0
 #endif
 #ifndef RS_ABI_VERSION_MINOR
-#define RS_ABI_VERSION_MINOR 1
+#define RS_ABI_VERSION_MINOR 3
 #endif
 
 #ifndef RS_MAX_INTERFACES

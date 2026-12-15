@@ -47,6 +47,14 @@
 #define ETH_P_8021AD 0x88A8
 #endif
 
+#ifndef ETH_P_9100
+#define ETH_P_9100  0x9100
+#endif
+
+#ifndef ETH_P_9200
+#define ETH_P_9200  0x9200
+#endif
+
 #ifndef IPPROTO_TCP
 #define IPPROTO_TCP  6
 #endif

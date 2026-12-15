@@ -53,8 +53,9 @@ static __always_inline int parse_packet_layers(struct xdp_md *ctx, struct rs_lay
         return -1;  /* Malformed Ethernet header */
     }
     
-    /* Parse VLAN tags (support up to 2 levels as defined in rs_layers) */
-    while (eth_type == bpf_htons(ETH_P_8021Q) || eth_type == bpf_htons(ETH_P_8021AD)) {
+    /* Parse VLAN tags (support up to 2 levels as defined in rs_layers).
+     * proto_is_vlan() covers 0x8100 / 0x88A8 / 0x9100 / 0x9200. */
+    while (proto_is_vlan(eth_type)) {
         struct vlan_hdr *vlan;
         
         /* Bounds check */

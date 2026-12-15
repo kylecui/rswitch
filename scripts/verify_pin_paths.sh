@@ -46,6 +46,10 @@ OPTIONAL_MAPS=(
     "voq_ringbuf"
     "voqd_state_map"
     "qos_config_map"
+    "rs_qinq_config_map"   # QinQ modules only: present when qinq/egress_qinq loaded
+    "rs_qinq_tpid_map"     # QinQ: per-port outer TPID (qinq module)
+    "rs_qinq_xlate_map"    # QinQ: C-VLAN / S-VLAN translation entries (qinq module)
+    "rs_qinq_untag_map"    # QinQ: untagged/priority-tag provisioning (qinq module, ABI 2.3)
 )
 
 echo "1. 检查 Core Infrastructure Maps"

@@ -44,22 +44,6 @@
 
 /* ── Struct definitions (map value types) ──────────────────────── */
 
-/* VLAN mode enumeration */
-enum rs_vlan_mode {
-    RS_VLAN_MODE_OFF = 0,       /* No VLAN processing */
-    RS_VLAN_MODE_ACCESS = 1,    /* Access port (untagged only) */
-    RS_VLAN_MODE_TRUNK = 2,     /* Trunk port (tagged + native) */
-    RS_VLAN_MODE_HYBRID = 3,    /* Hybrid port (complex rules) */
-    RS_VLAN_MODE_QINQ = 4,     /* Q-in-Q (802.1ad) */
-};
-
-struct rs_qinq_config {
-    __u16 s_vlan;
-    __u16 c_vlan_start;
-    __u16 c_vlan_end;
-    __u16 pad;
-};
-
 /*
  * Per-interface configuration loaded by user-space.
  * Modules read this to determine port behavior (VLAN mode, policies, etc.)
@@ -210,15 +194,6 @@ struct {
     __type(value, struct rs_port_config);
     __uint(pinning, LIBBPF_PIN_BY_NAME);
 } rs_port_config_map SEC(".maps");
-
-/* Q-in-Q configuration map */
-struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, RS_MAX_INTERFACES);
-    __type(key, __u32);                     /* ifindex */
-    __type(value, struct rs_qinq_config);
-    __uint(pinning, LIBBPF_PIN_BY_NAME);
-} qinq_config_map SEC(".maps");
 
 /* Interface index to port index mapping (ifindex -> 0-based port_idx) */
 struct {

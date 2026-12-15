@@ -676,5 +676,6 @@ All module source files are in `bpf/modules/`.
 - [API_Reference.md](./API_Reference.md) — Complete API reference
 - [CO-RE_Guide.md](./CO-RE_Guide.md) — Cross-kernel portability guide
 - [Configuration](../deployment/Configuration.md) — YAML profile format
+- **See Also**: QinQ optional modules [QinQ_Module.md](./QinQ_Module.md)
 - [Aux_XDP_Hooks.md](./Aux_XDP_Hooks.md) - Declarative attachment of standalone, non-pipeline XDP programs
 - **Paperwork deep-dives**: `docs/paperwork/` directory

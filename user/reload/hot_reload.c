@@ -50,7 +50,7 @@
 
 /* From rswitch_loader.c */
 #define RS_ABI_VERSION_MAJOR 2
-#define RS_ABI_VERSION_MINOR 1
+#define RS_ABI_VERSION_MINOR 3
 #define RS_ABI_VERSION ((RS_ABI_VERSION_MAJOR << 16) | RS_ABI_VERSION_MINOR)
 #define RS_ABI_MAJOR(v) ((v) >> 16)
 #define RS_ABI_MINOR(v) ((v) & 0xFFFF)
@@ -569,7 +569,7 @@ static int apply_pin_namespace(struct bpf_object *obj, const char *mod_name,
             continue;
         if (!bpf_map__pin_path(map))
             continue;
-        if (strncmp(name, "rs_", 3) == 0 || strcmp(name, "qinq_config_map") == 0)
+        if (strncmp(name, "rs_", 3) == 0)
             continue;
 
         if (!ns_dir_ready) {
@@ -597,6 +597,52 @@ static int apply_pin_namespace(struct bpf_object *obj, const char *mod_name,
         if (ret) {
             RS_LOG_ERROR("Failed to set pin path %s for %s: %s",
                          pin_path, name, strerror(-ret));
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+/* QinQ maps owned and pinned by the ingress qinq module and shared with
+ * egress_qinq (same names as in bpf/modules/qinq_map.h). */
+static const char *const rs_qinq_shared_maps[] = {
+    "rs_qinq_config_map",
+    "rs_qinq_tpid_map",
+    "rs_qinq_xlate_map",
+};
+
+/* Bind every QinQ map an egress object contains to the instance the ingress
+ * qinq module pinned. The object is opened with pin_root_path, so libbpf
+ * would otherwise create and pin its own copy whenever the owner is absent. */
+static int bind_egress_qinq_map(struct bpf_object *obj, const char *mod_name)
+{
+    char path[256];
+    int fd, ret;
+    size_t i;
+
+    for (i = 0; i < sizeof(rs_qinq_shared_maps) / sizeof(rs_qinq_shared_maps[0]); i++) {
+        const char *name = rs_qinq_shared_maps[i];
+        struct bpf_map *map = bpf_object__find_map_by_name(obj, name);
+
+        if (!map)
+            continue;
+
+        bpf_map__set_pin_path(map, NULL);
+
+        snprintf(path, sizeof(path), "%s/%s", BPF_PIN_PATH, name);
+        fd = bpf_obj_get(path);
+        if (fd < 0) {
+            RS_LOG_ERROR("[%s] egress_qinq requires the qinq ingress module "
+                         "(%s not pinned): %s", mod_name, name, strerror(errno));
+            return -1;
+        }
+
+        ret = bpf_map__reuse_fd(map, fd);
+        close(fd);
+        if (ret) {
+            RS_LOG_ERROR("[%s] failed to bind %s to pinned map: %s",
+                         mod_name, name, strerror(-ret));
             return -1;
         }
     }
@@ -642,6 +688,13 @@ static int verify_module_before_swap(struct reload_ctx *ctx, const char *module_
     }
 
     if (apply_pin_namespace(out->obj, expected_module_name, ctx->pin_namespace) < 0) {
+        bpf_object__close(out->obj);
+        out->obj = NULL;
+        return -1;
+    }
+
+    if (out->desc.hook == RS_HOOK_XDP_EGRESS &&
+        bind_egress_qinq_map(out->obj, expected_module_name) < 0) {
         bpf_object__close(out->obj);
         out->obj = NULL;
         return -1;

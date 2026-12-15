@@ -120,9 +120,14 @@ port_defaults:
 
 | Key | Type | Description |
 |-----|------|-------------|
-| `vlan_mode` | string | Default VLAN mode for all ports (`off`, `access`, `trunk`, `hybrid`) |
+| `vlan_mode` | string | Default VLAN mode for all ports (`off`, `access`, `trunk`, `hybrid`, `qinq`) |
 | `allowed_vlans` | int[] | Default allowed VLAN list |
 | `native_vlan` | int | Default native VLAN for trunk mode |
+| `s_vlan` | int | Default service VLAN for QinQ ports (optional) |
+| `c_vlan_start` | int | Default low end of the QinQ C-VLAN range (optional) |
+| `c_vlan_end` | int | Default high end of the QinQ C-VLAN range (optional) |
+| `c_vlan_range` | string | Default QinQ C-VLAN range as `"A-B"` (optional alternative to start/end) |
+| `outer_tpid` | int | Default QinQ outer (S-tag) TPID for all ports: `0x88A8` (default), `0x9100` or `0x9200`, decimal or `0x` hex (optional) |
 | `mac_learning` | bool | Default MAC learning toggle |
 | `default_priority` | int | Default QoS priority 0–7 |
 
@@ -155,10 +160,17 @@ ports:
 |-----|------|-------------|
 | `interface` | string | Interface name (e.g., `ens34`) |
 | `enabled` | bool | Whether this port is active |
-| `vlan_mode` | string | `off`, `access`, `trunk`, or `hybrid` |
+| `vlan_mode` | string | `off`, `access`, `trunk`, `hybrid`, or `qinq` |
 | `pvid` | int | Port VLAN ID (used in access mode) |
 | `native_vlan` | int | Native VLAN (used in trunk mode for untagged frames) |
 | `allowed_vlans` | int[] | List of allowed VLAN IDs (trunk/hybrid modes) |
+| `s_vlan` | int | Service VLAN ID expected/pushed on a QinQ port |
+| `c_vlan_start` | int | Low end of the accepted C-VLAN range on a QinQ port |
+| `c_vlan_end` | int | High end of the accepted C-VLAN range on a QinQ port |
+| `c_vlan_range` | string | `"A-B"` shorthand for `c_vlan_start`/`c_vlan_end` |
+| `outer_tpid` | int | QinQ outer (S-tag) TPID of the port: `0x88A8` (default), `0x9100` or `0x9200`, decimal or `0x` hex. `0x8100` and other values are rejected |
+| `c_vlan_translate_in` | string | QinQ ingress C-VLAN translation, wire to internal: `"from:to,from:to,..."`. Per-port only, not allowed under `port_defaults` |
+| `c_vlan_translate_out` | string | QinQ egress C-VLAN translation, internal to wire: `"from:to,from:to,..."`. Per-port only, not allowed under `port_defaults` |
 | `mac_learning` | bool | Per-port override for MAC learning |
 | `default_priority` | int | Default QoS priority 0–7 (7 = highest) |
 
@@ -170,6 +182,27 @@ ports:
 | `access` | 1 | Untagged traffic only; assigned to `pvid` |
 | `trunk` | 2 | Tagged traffic; `native_vlan` for untagged frames |
 | `hybrid` | 3 | Mix of tagged and untagged VLANs |
+| `qinq` | 4 | 802.1ad double-tag handling; see [QinQ Optional Modules](../development/QinQ_Module.md) |
+
+### QinQ ports
+
+A `qinq` port engages the optional `qinq` ingress module (stage 21) and `egress_qinq` egress module (stage 185). Both modules must be listed in the profile `ingress:`/`egress:` sections for QinQ processing to run.
+
+```yaml
+ports:
+  - interface: "ens35"
+    vlan_mode: qinq
+    s_vlan: 200
+    c_vlan_start: 10
+    c_vlan_end: 199
+    # c_vlan_range: "10-199"   # alternative to c_vlan_start/c_vlan_end
+    outer_tpid: 0x9100                       # optional, default 0x88A8
+    c_vlan_translate_in: "10:100, 11:101"    # optional, wire -> internal C-VLAN
+    c_vlan_translate_out: "100:10, 101:11"   # optional, internal -> wire C-VLAN
+    mac_learning: true
+```
+
+> **Current behavior**: the ingress module validates frames that arrive already double-tagged (outer TPID `outer_tpid`, default `0x88A8`, plus inner `0x8100`) and pushes an S-VLAN (port TPID, `s_vlan`, PCP copied from the customer tag) onto frames that carry a single `0x8100` C-tag, after the same C-VLAN range and membership checks. Untagged frames are dropped; they are not auto-provisioned. On egress the modules pop existing tags and push a C-VLAN (`0x8100`) then an S-VLAN (port TPID). The C-VLAN is translated through `c_vlan_translate_in` / `c_vlan_translate_out` when entries are configured; without entries it is unchanged. The three QinQ maps are `rs_qinq_config_map`, `rs_qinq_tpid_map` and `rs_qinq_xlate_map`; they exist only when the `qinq` module is loaded. Translation entries must be quoted (`"10:100"`): a YAML 1.1 parser reads an unquoted pair whose second VID is 59 or less (for example `10:30`) as a base-60 integer. See [QinQ Optional Modules](../development/QinQ_Module.md#profile-schema) for the validation rules.
 
 ## VLANs Section
 

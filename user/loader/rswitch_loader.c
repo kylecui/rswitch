@@ -53,16 +53,15 @@
 
 extern int profile_load_with_inheritance(const char *path, struct rs_profile *profile) __attribute__((weak));
 
+#include <linux/types.h>
 #include <rswitch_abi.h>
+#include <rswitch_qinq_uapi.h>
 
 #define RS_META_MAP_NAME "rs_meta"
 #define RS_META_PIN_PATH BPF_PIN_PATH "/" RS_META_MAP_NAME
 
-/* VLAN mode enumeration (must match bpf/core/map_defs.h) */
-#define RS_VLAN_MODE_OFF    0
-#define RS_VLAN_MODE_ACCESS 1
-#define RS_VLAN_MODE_TRUNK  2
-#define RS_VLAN_MODE_HYBRID 3
+/* VLAN mode enumeration (RS_VLAN_MODE_OFF..RS_VLAN_MODE_QINQ) and
+ * struct rs_qinq_config come from <rswitch_abi.h> (ABI public types). */
 
 struct rs_port_config {
     __u32 ifindex;
@@ -1210,6 +1209,66 @@ static int open_pinned_module_map(const struct loader_ctx *ctx, const char *map_
     return bpf_obj_get(path);
 }
 
+#define RS_QINQ_CONFIG_MAP "rs_qinq_config_map"
+#define RS_QINQ_TPID_MAP   "rs_qinq_tpid_map"
+#define RS_QINQ_XLATE_MAP  "rs_qinq_xlate_map"
+#define RS_QINQ_UNTAG_MAP  "rs_qinq_untag_map"
+
+/* Maps the ingress "qinq" module defines and pins; egress_qinq refers to the
+ * same symbols and must share the instances, not own copies.
+ * rs_qinq_untag_map is intentionally absent: it is compiled into the ingress
+ * object only (RS_QINQ_UNTAG_MAP_OWNER), so egress_qinq never references it. */
+static const char *const rs_qinq_shared_maps[] = {
+    RS_QINQ_CONFIG_MAP,
+    RS_QINQ_TPID_MAP,
+    RS_QINQ_XLATE_MAP,
+};
+
+static int is_qinq_shared_map(const char *name)
+{
+    for (size_t i = 0; i < sizeof(rs_qinq_shared_maps) / sizeof(rs_qinq_shared_maps[0]); i++)
+        if (strcmp(name, rs_qinq_shared_maps[i]) == 0)
+            return 1;
+    return 0;
+}
+
+/* Bind one QinQ map of an egress module to the ingress-owned pinned map.
+ *
+ * Egress objects are opened without pin_root_path, but libbpf still assigns
+ * /sys/fs/bpf/<name> to every LIBBPF_PIN_BY_NAME map, so without an explicit
+ * bind the egress hook would create and pin a private copy whenever the
+ * ingress owner is absent, and the two hooks would see different state.
+ * Must run after open, before load. */
+static int bind_egress_qinq_map(const struct loader_ctx *ctx,
+                                 const struct loaded_module *mod,
+                                 struct bpf_map *map)
+{
+    const char *name = bpf_map__name(map);
+    int fd, ret;
+
+    bpf_map__set_pin_path(map, NULL);
+
+    fd = open_pinned_module_map(ctx, name);
+    if (fd < 0) {
+        RS_LOG_ERROR("[%s] egress_qinq requires the qinq ingress module in the profile "
+                     "(%s not pinned): %s",
+                     mod->name, name, strerror(errno));
+        return -1;
+    }
+
+    ret = bpf_map__reuse_fd(map, fd);
+    close(fd);
+    if (ret) {
+        RS_LOG_ERROR("[%s] failed to bind %s to pinned map: %s",
+                     mod->name, name, strerror(-ret));
+        return -1;
+    }
+
+    RS_LOG_DEBUG("[%s] %s bound to pinned ingress map (fd=%d)",
+                 mod->name, name, bpf_map__fd(map));
+    return 0;
+}
+
 static int apply_module_map_pin_namespace(const struct loader_ctx *ctx,
                                           struct bpf_object *obj,
                                           const char *mod_name)
@@ -1319,6 +1378,11 @@ static void dhcp_snoop_prepopulate(struct loader_ctx *ctx)
 static int load_modules(struct loader_ctx *ctx)
 {
     int i, err;
+
+    /* Load in stage order: egress_qinq (185) binds to the maps that the
+     * ingress qinq module (21) pins, so the owner must load first. The qsort
+     * in build_prog_array() is too late for that and is idempotent. */
+    qsort(ctx->modules, ctx->num_modules, sizeof(struct loaded_module), compare_modules);
     
     for (i = 0; i < ctx->num_modules; i++) {
         struct loaded_module *mod = &ctx->modules[i];
@@ -1355,6 +1419,15 @@ static int load_modules(struct loader_ctx *ctx)
                         if (ret)
                             RS_LOG_WARN("[%s] reuse_fd(rs_progs egress) failed: %s",
                                         mod->name, strerror(-ret));
+                    }
+                    continue;
+                }
+
+                if (is_qinq_shared_map(name)) {
+                    if (bind_egress_qinq_map(ctx, mod, map) < 0) {
+                        bpf_object__close(mod->obj);
+                        mod->obj = NULL;
+                        return -1;
                     }
                     continue;
                 }
@@ -1679,13 +1752,15 @@ static int configure_ports(struct loader_ctx *ctx)
                 continue;
             }
             
-            const char *mode_str[] = {"OFF", "ACCESS", "TRUNK", "HYBRID"};
+            const char *mode_str[] = {"OFF", "ACCESS", "TRUNK", "HYBRID", "QINQ"};
             printf("  Port %u (%s) -> port_idx %u: mode=%s", ifindex, pport->interface, port_idx, 
-                   mode_str[pport->vlan_mode < 4 ? pport->vlan_mode : 0]);
+                   mode_str[pport->vlan_mode < 5 ? pport->vlan_mode : 0]);
             if (pport->vlan_mode == RS_VLAN_MODE_ACCESS) {
                 printf(", access_vlan=%d", pport->access_vlan);
             } else if (pport->vlan_mode == RS_VLAN_MODE_TRUNK) {
                 printf(", native=%d, allowed=%d VLANs", pport->native_vlan, pport->allowed_vlan_count);
+            } else if (pport->vlan_mode == RS_VLAN_MODE_QINQ) {
+                printf(", s_vlan=%d, c_vlan=%d-%d", pport->s_vlan, pport->c_vlan_start, pport->c_vlan_end);
             }
             printf(", learning=%s\n", pport->mac_learning ? "on" : "off");
         }
@@ -1733,13 +1808,15 @@ static int configure_ports(struct loader_ctx *ctx)
                 continue;
             }
 
-            const char *mode_str[] = {"OFF", "ACCESS", "TRUNK", "HYBRID"};
+            const char *mode_str[] = {"OFF", "ACCESS", "TRUNK", "HYBRID", "QINQ"};
             printf("  Port %u -> port_idx %u: mode=%s (from port_defaults)", ifindex, port_idx,
-                   mode_str[pd->vlan_mode < 4 ? pd->vlan_mode : 0]);
+                   mode_str[pd->vlan_mode < 5 ? pd->vlan_mode : 0]);
             if (pd->vlan_mode == RS_VLAN_MODE_ACCESS) {
                 printf(", access_vlan=%d", pd->access_vlan);
             } else if (pd->vlan_mode == RS_VLAN_MODE_TRUNK) {
                 printf(", native=%d, allowed=%d VLANs", pd->native_vlan, pd->allowed_vlan_count);
+            } else if (pd->vlan_mode == RS_VLAN_MODE_QINQ) {
+                printf(", s_vlan=%d, c_vlan=%d-%d", pd->s_vlan, pd->c_vlan_start, pd->c_vlan_end);
             }
             printf(", learning=%s\n", pd->mac_learning ? "on" : "off");
         }
@@ -1794,13 +1871,475 @@ static int configure_ports(struct loader_ctx *ctx)
         if (!if_indextoname(ifindex, ifname))
             snprintf(ifname, sizeof(ifname), "if%u", ifindex);
         
-        const char *mode_str[] = {"OFF", "ACCESS", "TRUNK", "HYBRID"};
+        const char *mode_str[] = {"OFF", "ACCESS", "TRUNK", "HYBRID", "QINQ"};
         printf("  Port %u (%s) -> port_idx %u: mode=%s, vlan=%d, learning=%s\n", 
                ifindex, ifname, port_idx, mode_str[vlan_mode], default_vlan,
                cfg.learning ? "on" : "off");
     }
     
     return 0;
+}
+
+/* 1 = valid QinQ port, 0 = not a QinQ port, -1 = invalid QinQ config */
+static int validate_qinq_port(const struct rs_profile_port *p, const char *label)
+{
+    if (p->vlan_mode != RS_VLAN_MODE_QINQ)
+        return 0;
+
+    if (p->s_vlan < 1 || p->s_vlan > 4094) {
+        RS_LOG_ERROR("QinQ port %s: s_vlan=%d invalid (expected 1-4094)", label, p->s_vlan);
+        return -1;
+    }
+    if (p->c_vlan_start < 1 || p->c_vlan_start > 4094 ||
+        p->c_vlan_end < 1 || p->c_vlan_end > 4094) {
+        RS_LOG_ERROR("QinQ port %s: c_vlan range %d-%d invalid (expected 1-4094)",
+                     label, p->c_vlan_start, p->c_vlan_end);
+        return -1;
+    }
+    if (p->c_vlan_start > p->c_vlan_end) {
+        RS_LOG_ERROR("QinQ port %s: c_vlan_start %d > c_vlan_end %d",
+                     label, p->c_vlan_start, p->c_vlan_end);
+        return -1;
+    }
+
+    /* The data path runs the C-VLAN range check on the provisioned VID, so an
+     * untagged_c_vlan outside the range could never admit a frame. */
+    if (p->untagged_c_vlan < 0 || p->untagged_c_vlan > 4094 ||
+        p->untagged_pcp < 0 || p->untagged_pcp > 7 ||
+        p->untagged_dei < 0 || p->untagged_dei > 1) {
+        RS_LOG_ERROR("QinQ port %s: untagged provisioning invalid (untagged_c_vlan=%d, "
+                     "expected 0 or 1-4094; untagged_pcp=%d, expected 0-7; "
+                     "untagged_dei=%d, expected 0 or 1)",
+                     label, p->untagged_c_vlan, p->untagged_pcp, p->untagged_dei);
+        return -1;
+    }
+    if (p->untagged_c_vlan != 0 &&
+        (p->untagged_c_vlan < p->c_vlan_start || p->untagged_c_vlan > p->c_vlan_end)) {
+        RS_LOG_ERROR("QinQ port %s: untagged_c_vlan %d is outside the C-VLAN range %d-%d",
+                     label, p->untagged_c_vlan, p->c_vlan_start, p->c_vlan_end);
+        return -1;
+    }
+    return 1;
+}
+
+static const char *qinq_xlate_kind_str(uint8_t kind)
+{
+    return kind == RS_PROFILE_XLATE_S ? "S-VLAN" : "C-VLAN";
+}
+
+static const char *qinq_xlate_dir_str(uint8_t dir)
+{
+    return dir == RS_PROFILE_XLATE_EGRESS ? "egress" : "ingress";
+}
+
+/* Translation entries of ports[port_idx]; dir or kind < 0 means "any". */
+static int count_port_xlates(const struct rs_profile *prof, int port_idx, int dir, int kind)
+{
+    int i, n = 0;
+
+    if (!prof->xlates)
+        return 0;
+
+    for (i = 0; i < prof->xlate_count; i++) {
+        const struct rs_profile_xlate *x = &prof->xlates[i];
+
+        if (x->port_idx == port_idx &&
+            (dir < 0 || x->dir == dir) && (kind < 0 || x->kind == kind))
+            n++;
+    }
+    return n;
+}
+
+/* Translation entries of a QinQ port before anything is written: VIDs and
+ * duplicates (the parser enforces both already) and the S-VLAN relation to
+ * the port's s_vlan. Returns 0 or -1. */
+static int validate_port_xlates(const struct rs_profile *prof, int port_idx,
+                                const struct rs_profile_port *p, const char *label)
+{
+    int i, j;
+
+    if (!prof->xlates)
+        return 0;
+
+    for (i = 0; i < prof->xlate_count; i++) {
+        const struct rs_profile_xlate *x = &prof->xlates[i];
+
+        if (x->port_idx != port_idx)
+            continue;
+
+        if (x->dir > RS_PROFILE_XLATE_EGRESS ||
+            (x->kind != RS_PROFILE_XLATE_C && x->kind != RS_PROFILE_XLATE_S)) {
+            RS_LOG_ERROR("QinQ port %s: translation %u->%u has an unknown direction %u "
+                         "or kind %u", label, x->from, x->to, x->dir, x->kind);
+            return -1;
+        }
+        if (x->from < 1 || x->from > 4094 || x->to < 1 || x->to > 4094) {
+            RS_LOG_ERROR("QinQ port %s: %s %s translation %u->%u invalid (expected VIDs 1-4094)",
+                         label, qinq_xlate_dir_str(x->dir), qinq_xlate_kind_str(x->kind),
+                         x->from, x->to);
+            return -1;
+        }
+
+        /* The data path only ever looks the S-VLAN up across the internal
+         * s_vlan: qinq requires the translated wire S-VLAN to equal s_vlan,
+         * egress_qinq looks up {s_vlan -> wire S-VLAN}. */
+        if (x->kind == RS_PROFILE_XLATE_S &&
+            ((x->dir == RS_PROFILE_XLATE_INGRESS && x->to != p->s_vlan) ||
+             (x->dir == RS_PROFILE_XLATE_EGRESS && x->from != p->s_vlan))) {
+            RS_LOG_ERROR("QinQ port %s: %s S-VLAN translation %u->%u does not %s the port's "
+                         "s_vlan %d (ingress entries translate a wire S-VLAN to s_vlan, "
+                         "egress entries translate s_vlan to the wire S-VLAN)",
+                         label, qinq_xlate_dir_str(x->dir), x->from, x->to,
+                         x->dir == RS_PROFILE_XLATE_INGRESS ? "translate to" : "translate from",
+                         p->s_vlan);
+            return -1;
+        }
+
+        for (j = 0; j < i; j++) {
+            const struct rs_profile_xlate *y = &prof->xlates[j];
+
+            if (y->port_idx == port_idx && y->dir == x->dir && y->kind == x->kind &&
+                y->from == x->from) {
+                RS_LOG_ERROR("QinQ port %s: duplicate %s %s translation for VLAN %u "
+                             "(already %u->%u)",
+                             label, qinq_xlate_dir_str(x->dir), qinq_xlate_kind_str(x->kind),
+                             x->from, x->from, y->to);
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int write_qinq_config(int fd, __u32 ifindex, const struct rs_profile_port *p)
+{
+    struct rs_qinq_config cfg = {
+        .s_vlan       = (__u16)p->s_vlan,
+        .c_vlan_start = (__u16)p->c_vlan_start,
+        .c_vlan_end   = (__u16)p->c_vlan_end,
+    };
+    
+    return bpf_map_update_elem(fd, &ifindex, &cfg, BPF_ANY);
+}
+
+/* Program all per-port QinQ maps of one port: rs_qinq_config_map, the outer
+ * TPID (0x88A8 when the profile leaves it at 0), the untagged provisioning
+ * entry of rs_qinq_untag_map (only when untagged_c_vlan != 0; untag_fd < 0
+ * means no port needs it) and the VLAN translation entries of ports[port_idx]
+ * (port_idx < 0: none, i.e. port_defaults).
+ * Returns the number of translation entries written, -1 with errno set
+ * (E2BIG when the xlate map would exceed RS_MAX_QINQ_XLATES). */
+static int write_qinq_port(int cfg_fd, int tpid_fd, int untag_fd, int xlate_fd, __u32 ifindex,
+                           const struct rs_profile_port *p, int port_idx,
+                           const struct rs_profile *prof, int *xlate_total)
+{
+    struct rs_qinq_tpid_cfg tpid = {
+        .outer_tpid = (__u16)(p->outer_tpid ? p->outer_tpid : RS_QINQ_TPID_DEFAULT),
+    };
+    int i, n = 0;
+
+    if (write_qinq_config(cfg_fd, ifindex, p) < 0)
+        return -1;
+
+    if (bpf_map_update_elem(tpid_fd, &ifindex, &tpid, BPF_ANY) < 0)
+        return -1;
+
+    if (p->untagged_c_vlan != 0) {
+        struct rs_qinq_untag_cfg untag = {
+            .c_vlan = (__u16)p->untagged_c_vlan,
+            .pcp    = (__u8)p->untagged_pcp,
+            .dei    = (__u8)p->untagged_dei,
+        };
+
+        if (untag_fd < 0) {
+            errno = ENOENT;
+            return -1;
+        }
+        if (bpf_map_update_elem(untag_fd, &ifindex, &untag, BPF_ANY) < 0)
+            return -1;
+    }
+
+    if (port_idx < 0 || !prof->xlates)
+        return 0;
+
+    for (i = 0; i < prof->xlate_count; i++) {
+        const struct rs_profile_xlate *x = &prof->xlates[i];
+        struct rs_qinq_xlate_key key = {
+            .ifindex = ifindex,
+            .vid     = x->from,
+            .dir     = x->dir,
+            .kind    = x->kind,
+        };
+        struct rs_qinq_xlate_val val = {
+            .new_vid = x->to,
+        };
+
+        if (x->port_idx != port_idx)
+            continue;
+        if (*xlate_total >= RS_MAX_QINQ_XLATES) {
+            errno = E2BIG;
+            return -1;
+        }
+        if (bpf_map_update_elem(xlate_fd, &key, &val, BPF_ANY) < 0)
+            return -1;
+        (*xlate_total)++;
+        n++;
+    }
+
+    return n;
+}
+
+/* rs_qinq_untag_map and kind = RS_QINQ_XLATE_S exist in the QinQ modules
+ * since ABI 2.3. */
+#define RS_QINQ_ABI_MINOR_UNTAG_PROVISION 3
+
+/* ABI minor the module `name` was compiled against (its .rodata.mod
+ * descriptor, read at discovery time), or -1 when it is not in the pipeline. */
+static int loaded_module_abi_minor(const struct loader_ctx *ctx, const char *name)
+{
+    int i;
+
+    for (i = 0; i < ctx->num_modules; i++)
+        if (strcmp(ctx->modules[i].name, name) == 0)
+            return (int)RS_ABI_MINOR(ctx->modules[i].desc.abi_version);
+    return -1;
+}
+
+/* The profile uses `feature`, which the module `name` only implements since
+ * ABI 2.`minor`. A module that is not loaded is an error when `required`,
+ * otherwise a warning (nothing would read the entries). Returns 0 or -1. */
+static int qinq_require_abi_minor(const struct loader_ctx *ctx, const char *module,
+                                  int minor, const char *feature, int required)
+{
+    int have = loaded_module_abi_minor(ctx, module);
+
+    if (have >= minor)
+        return 0;
+
+    if (have < 0) {
+        if (required)
+            RS_LOG_ERROR("profile uses QinQ %s but the '%s' module is not loaded",
+                         feature, module);
+        else
+            RS_LOG_WARN("profile uses QinQ %s but the '%s' module is not loaded; "
+                        "the entries have no effect", feature, module);
+        return required ? -1 : 0;
+    }
+
+    RS_LOG_ERROR("profile uses QinQ %s but the '%s' module predates ABI 2.%d "
+                 "(compiled against ABI 2.%d); rebuild it",
+                 feature, module, minor, have);
+    return -1;
+}
+
+static void print_qinq_port_provisioned(const char *ifname, __u32 ifindex,
+                                        const struct rs_profile_port *p,
+                                        int port_idx, const struct rs_profile *prof,
+                                        const char *source)
+{
+    int nx = count_port_xlates(prof, port_idx, -1, -1);
+    int nc = count_port_xlates(prof, port_idx, -1, RS_PROFILE_XLATE_C);
+
+    printf("  QinQ %s (ifindex=%u): S-VLAN=%d, C-VLAN=%d-%d%s",
+           ifname, ifindex, p->s_vlan, p->c_vlan_start, p->c_vlan_end, source);
+    if (p->outer_tpid)
+        printf(", outer TPID=0x%04X", p->outer_tpid);
+    if (p->untagged_c_vlan)
+        printf(", untagged C-VLAN=%d (pcp=%d dei=%d)",
+               p->untagged_c_vlan, p->untagged_pcp, p->untagged_dei);
+    if (nx > 0)
+        printf(", VLAN translations=%d (C-VLAN=%d S-VLAN=%d)", nx, nc, nx - nc);
+    printf("\n");
+}
+
+/* Program per-port QinQ config into the maps owned and pinned by the ingress
+ * qinq module that load_modules() has already loaded: rs_qinq_config_map
+ * (S-VLAN, C-VLAN range), rs_qinq_tpid_map (outer TPID),
+ * rs_qinq_untag_map (untagged/priority-tag provisioning, when any QinQ port
+ * opts in) and rs_qinq_xlate_map (C-VLAN and S-VLAN translation entries of
+ * explicit ports: items).
+ * Port selection matches configure_ports(): explicit ports: win, otherwise
+ * port_defaults apply to every --ifaces interface. Non-QinQ profiles never
+ * touch the maps. */
+static int configure_qinq(struct loader_ctx *ctx)
+{
+    struct rs_profile *prof = &ctx->profile;
+    int use_defaults = 0, qinq_ports = 0, need_xlate = 0, xlate_total = 0;
+    int need_untag = 0, need_s_in = 0, need_s_out = 0;
+    int fd = -1, tpid_fd = -1, untag_fd = -1, xlate_fd = -1, i, rc = 0;
+    
+    if (!ctx->use_profile)
+        return 0;
+    
+    if (prof->port_count > 0) {
+        for (i = 0; i < prof->port_count; i++) {
+            const struct rs_profile_port *p = &prof->ports[i];
+            int r = validate_qinq_port(p, p->interface);
+            int nx;
+
+            if (r < 0)
+                return -1;
+            qinq_ports += r;
+
+            nx = count_port_xlates(prof, i, -1, -1);
+            if (nx > 0 && r == 0)
+                RS_LOG_WARN("QinQ: port %s has %d VLAN translation entries but "
+                            "vlan_mode is not qinq; they are ignored",
+                            p->interface, nx);
+            need_xlate += nx;
+
+            if (r == 0) {
+                if (p->untagged_c_vlan != 0)
+                    RS_LOG_WARN("QinQ: port %s has untagged_c_vlan=%d but vlan_mode is "
+                                "not qinq; untagged provisioning is ignored",
+                                p->interface, p->untagged_c_vlan);
+                continue;
+            }
+            if (validate_port_xlates(prof, i, p, p->interface) < 0)
+                return -1;
+            need_untag += (p->untagged_c_vlan != 0);
+            need_s_in  += count_port_xlates(prof, i, RS_PROFILE_XLATE_INGRESS,
+                                            RS_PROFILE_XLATE_S);
+            need_s_out += count_port_xlates(prof, i, RS_PROFILE_XLATE_EGRESS,
+                                            RS_PROFILE_XLATE_S);
+        }
+        if (need_xlate > RS_MAX_QINQ_XLATES) {
+            RS_LOG_ERROR("profile defines %d VLAN translation entries, "
+                         "rs_qinq_xlate_map holds %d", need_xlate, RS_MAX_QINQ_XLATES);
+            return -1;
+        }
+    } else if (prof->has_port_defaults) {
+        int r = validate_qinq_port(&prof->port_defaults, "port_defaults");
+        if (r < 0)
+            return -1;
+        use_defaults = 1;
+        qinq_ports = r ? ctx->num_interfaces : 0;
+        need_untag = (r && prof->port_defaults.untagged_c_vlan != 0)
+                         ? ctx->num_interfaces : 0;
+    }
+    
+    if (qinq_ports == 0)
+        return 0;
+    
+    fd = open_pinned_module_map(ctx, RS_QINQ_CONFIG_MAP);
+    if (fd < 0) {
+        RS_LOG_ERROR("profile enables vlan_mode qinq but the 'qinq' module is not loaded "
+                     "(rs_qinq_config_map: %s)", strerror(errno));
+        return -1;
+    }
+
+    /* Version gate before anything is written: an object compiled before
+     * ABI 2.3 neither pins rs_qinq_untag_map nor reads kind = S entries. */
+    if (need_untag > 0 &&
+        qinq_require_abi_minor(ctx, "qinq", RS_QINQ_ABI_MINOR_UNTAG_PROVISION,
+                               "untagged provisioning", 1) < 0) {
+        close(fd);
+        return -1;
+    }
+    if (need_s_in > 0 &&
+        qinq_require_abi_minor(ctx, "qinq", RS_QINQ_ABI_MINOR_UNTAG_PROVISION,
+                               "ingress S-VLAN translation", 1) < 0) {
+        close(fd);
+        return -1;
+    }
+    if (need_s_out > 0 &&
+        qinq_require_abi_minor(ctx, "egress_qinq", RS_QINQ_ABI_MINOR_UNTAG_PROVISION,
+                               "egress S-VLAN translation", 0) < 0) {
+        close(fd);
+        return -1;
+    }
+
+    /* Every QinQ port gets a TPID entry, so this map is required as well. It
+     * ships with the qinq module (bpf/modules/qinq_map.h): a missing pin means
+     * the pinned qinq object predates ABI 2.2. */
+    tpid_fd = open_pinned_module_map(ctx, RS_QINQ_TPID_MAP);
+    if (tpid_fd < 0) {
+        RS_LOG_ERROR("profile enables vlan_mode qinq but the 'qinq' module is not loaded "
+                     "from a current build (%s: %s)", RS_QINQ_TPID_MAP, strerror(errno));
+        close(fd);
+        return -1;
+    }
+
+    if (need_xlate > 0) {
+        xlate_fd = open_pinned_module_map(ctx, RS_QINQ_XLATE_MAP);
+        if (xlate_fd < 0) {
+            RS_LOG_ERROR("profile defines VLAN translations but the 'qinq' module is "
+                         "not loaded from a current build (%s: %s)",
+                         RS_QINQ_XLATE_MAP, strerror(errno));
+            close(tpid_fd);
+            close(fd);
+            return -1;
+        }
+    }
+
+    if (need_untag > 0) {
+        untag_fd = open_pinned_module_map(ctx, RS_QINQ_UNTAG_MAP);
+        if (untag_fd < 0) {
+            RS_LOG_ERROR("profile enables untagged QinQ provisioning but the qinq module "
+                         "ABI < 2.3 / " RS_QINQ_UNTAG_MAP " is not pinned (%s)",
+                         strerror(errno));
+            if (xlate_fd >= 0)
+                close(xlate_fd);
+            close(tpid_fd);
+            close(fd);
+            return -1;
+        }
+    }
+    
+    printf("Configuring QinQ ports (%d):\n", qinq_ports);
+    
+    if (use_defaults) {
+        const struct rs_profile_port *p = &prof->port_defaults;
+        
+        for (i = 0; i < ctx->num_interfaces; i++) {
+            __u32 ifindex = ctx->interfaces[i];
+            char ifname[IF_NAMESIZE];
+            
+            if (!if_indextoname(ifindex, ifname))
+                snprintf(ifname, sizeof(ifname), "if%u", ifindex);
+            
+            if (write_qinq_port(fd, tpid_fd, untag_fd, xlate_fd, ifindex, p, -1, prof,
+                                &xlate_total) < 0) {
+                RS_LOG_ERROR("Failed to write QinQ config for %s: %s", ifname, strerror(errno));
+                rc = -1;
+                continue;
+            }
+            print_qinq_port_provisioned(ifname, ifindex, p, -1, prof, " (from port_defaults)");
+        }
+    } else {
+        for (i = 0; i < prof->port_count; i++) {
+            const struct rs_profile_port *p = &prof->ports[i];
+            __u32 ifindex;
+            int nx;
+            
+            if (p->vlan_mode != RS_VLAN_MODE_QINQ)
+                continue;
+            
+            ifindex = if_nametoindex(p->interface);
+            if (ifindex == 0) {
+                RS_LOG_WARN("QinQ: interface %s not found, skipping", p->interface);
+                continue;
+            }
+            
+            nx = write_qinq_port(fd, tpid_fd, untag_fd, xlate_fd, ifindex, p, i, prof,
+                                 &xlate_total);
+            if (nx < 0) {
+                RS_LOG_ERROR("Failed to write QinQ config for %s: %s",
+                             p->interface, strerror(errno));
+                rc = -1;
+                continue;
+            }
+            print_qinq_port_provisioned(p->interface, ifindex, p, i, prof, "");
+        }
+    }
+    
+    if (xlate_fd >= 0)
+        close(xlate_fd);
+    if (untag_fd >= 0)
+        close(untag_fd);
+    close(tpid_fd);
+    close(fd);
+    return rc;
 }
 
 static int parse_int64_value(const char *str, __s64 *out)
@@ -2234,6 +2773,7 @@ static int populate_diag_targets(struct loader_ctx *ctx)
             __u16 module_id;
         } known_modules[] = {
             { "vlan",           20 },  /* RS_MOD_VLAN */
+            { "qinq",           20 },  /* RS_MOD_VLAN (QinQ ingress, stage 21) */
             { "qos_classify",   25 },  /* RS_MOD_QOS_CLASSIFY */
             { "acl",            30 },  /* RS_MOD_ACL */
             { "route",          40 },  /* RS_MOD_ROUTE */
@@ -2244,6 +2784,7 @@ static int populate_diag_targets(struct loader_ctx *ctx)
             { "lastcall",       90 },  /* RS_MOD_LASTCALL */
             { "egress_qos",    170 },  /* RS_MOD_EGRESS_QOS */
             { "egress_vlan",   180 },  /* RS_MOD_EGRESS_VLAN */
+            { "egress_qinq",   180 },  /* RS_MOD_EGRESS_VLAN (QinQ egress, stage 185) */
             { "egress_final",  190 },  /* RS_MOD_EGRESS_FINAL */
             { "veth_egress",   191 },  /* RS_MOD_VETH_EGRESS */
             { "source_guard",  4097 }, /* RS_MOD_USER_BASE + 1 */
@@ -3898,6 +4439,12 @@ int main(int argc, char **argv)
     
     /* Configure ports */
     configure_ports(&ctx);
+
+    /* Program QinQ per-port config (needs the qinq module's pinned map) */
+    if (configure_qinq(&ctx) < 0) {
+        cleanup(&ctx);
+        return 1;
+    }
     
     /* Initialize VLAN map with default configuration */
     initialize_vlan_map(&ctx);

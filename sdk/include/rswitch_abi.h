@@ -54,11 +54,11 @@
 /* ── ABI version ───────────────────────────────────────────────── */
 
 #define RS_ABI_VERSION_MAJOR 2
-#define RS_ABI_VERSION_MINOR 1
+#define RS_ABI_VERSION_MINOR 3
 #define RS_ABI_VERSION ((RS_ABI_VERSION_MAJOR << 16) | RS_ABI_VERSION_MINOR)
 
 #define RS_ABI_VERSION_1 ((1u << 16) | 0)  /* Historical: ABI v1.0 */
-#define RS_ABI_VERSION_2 RS_ABI_VERSION     /* Current: ABI v2.1 */
+#define RS_ABI_VERSION_2 RS_ABI_VERSION     /* Current: ABI v2.3 */
 
 #define RS_ABI_MAJOR(v) ((v) >> 16)
 #define RS_ABI_MINOR(v) ((v) & 0xFFFF)
@@ -79,6 +79,12 @@
 #define RS_CAP_AUX_XDP_HOOKS        (1u << 3)  /* Profile aux_xdp_hooks (tc/extra XDP attachments) */
 #define RS_CAP_OBS_OPT_OUT          (1u << 4)  /* RS_NO_OBS_MAPS build-time observability opt-out */
 #define RS_CAP_FAILCLOSED_TAILCALL  (1u << 5)  /* RS_TAIL_CALL_NEXT_OR_DROP / RS_TAIL_CALL_EGRESS_OR_DROP */
+#define RS_CAP_QINQ_TPID            (1u << 6)  /* Per-port QinQ outer TPID (rs_qinq_tpid_map, 0x88A8/0x9100/0x9200) */
+#define RS_CAP_QINQ_CVID_XLATE      (1u << 7)  /* Per-port QinQ C-VLAN translation in/out (rs_qinq_xlate_map) */
+#define RS_CAP_QINQ_INNER_PCP_DEI   (1u << 8)  /* QinQ inner C-tag PCP/DEI carry-through on egress */
+#define RS_CAP_QINQ_SVID_XLATE      (1u << 9)  /* Per-port QinQ S-VLAN translation in/out (rs_qinq_xlate_map, kind=S) */
+#define RS_CAP_QINQ_UNTAG_PROVISION (1u << 10) /* Opt-in untagged/priority-tag auto-provisioning (rs_qinq_untag_map) */
+#define RS_CAP_QINQ_ROUTED_REBUILD  (1u << 11) /* Egress C+S rebuild from ctx metadata when no wire tag is left (routed/stripped) */
 
 /* OR of every capability this platform implements. Exposed via rs_meta. */
 #define RS_CAPS_IMPLEMENTED ( \
@@ -87,7 +93,13 @@
     RS_CAP_MAP_PIN_NAMESPACE | \
     RS_CAP_AUX_XDP_HOOKS | \
     RS_CAP_OBS_OPT_OUT | \
-    RS_CAP_FAILCLOSED_TAILCALL)
+    RS_CAP_FAILCLOSED_TAILCALL | \
+    RS_CAP_QINQ_TPID | \
+    RS_CAP_QINQ_CVID_XLATE | \
+    RS_CAP_QINQ_INNER_PCP_DEI | \
+    RS_CAP_QINQ_SVID_XLATE | \
+    RS_CAP_QINQ_UNTAG_PROVISION | \
+    RS_CAP_QINQ_ROUTED_REBUILD)
 
 #define RS_ABI_VERSION_STRING_MAX 32
 
@@ -98,7 +110,7 @@
  *
  * Layout is frozen for ABI MAJOR 2. `abi_major`/`abi_minor` mirror
  * RS_ABI_VERSION_MAJOR/MINOR of the running loader; `version` is a
- * NUL-terminated human-readable string (e.g. "rswitch 2.1").
+ * NUL-terminated human-readable string (e.g. "rswitch 2.3").
  * `reserved` MUST be written as 0 by this loader and MUST be ignored by
  * readers; it may be assigned by a future MINOR version.
  */
@@ -225,6 +237,31 @@ RS_API_EXPERIMENTAL struct rs_module_deps {
 #define RS_MAX_ALLOWED_VLANS 128    /* Maximum allowed VLANs per port */
 #define RS_VLAN_MAX_DEPTH   2       /* Q-in-Q support (802.1ad) */
 #define RS_DEFAULT_VLAN     1       /* IEEE 802.1Q default VLAN */
+
+/* ── VLAN & QinQ public ABI types ──────────────────────────────── */
+
+#ifndef __RS_VLAN_MODE_DEFINED
+#define __RS_VLAN_MODE_DEFINED
+/* ABI public type: port VLAN operating mode */
+RS_API_STABLE enum rs_vlan_mode {
+    RS_VLAN_MODE_OFF    = 0,    /* No VLAN processing */
+    RS_VLAN_MODE_ACCESS = 1,    /* Access port (untagged only) */
+    RS_VLAN_MODE_TRUNK  = 2,    /* Trunk port (tagged + native) */
+    RS_VLAN_MODE_HYBRID = 3,    /* Hybrid port (complex rules) */
+    RS_VLAN_MODE_QINQ   = 4,    /* Q-in-Q (802.1ad) */
+};
+#endif
+
+#ifndef __RS_QINQ_CONFIG_DEFINED
+#define __RS_QINQ_CONFIG_DEFINED
+/* ABI public type: per-port QinQ (802.1ad) configuration */
+RS_API_STABLE struct rs_qinq_config {
+    __u16 s_vlan;
+    __u16 c_vlan_start;
+    __u16 c_vlan_end;
+    __u16 pad;
+};
+#endif
 
 /* ── Verifier-safe offset masks ────────────────────────────────── */
 
