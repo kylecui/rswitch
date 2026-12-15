@@ -113,6 +113,7 @@ Multi-component network infrastructure platform combining:
 | BPF QoS | XDP qos stage | Priority mismap | Unit | DSCP marking, priority assignment, remarking | Medium | |
 | BPF egress_vlan | XDP devmap stage 180 | Tag insertion/removal error | Unit / Integration | Push/pop/swap tags | High | |
 | BPF egress_final | XDP devmap stage 190 | Packet drop on egress | Unit | Normal forward, stats update | Medium | |
+| BPF egress_qinq | XDP devmap stage 185 | S/C-tag rewrite wrong, out-of-range C-VLAN leak | Integration (data-plane) | Real `bpf_redirect_map` → devmap egress prog on veth: S-VLAN replaced, C-VLAN/PCP kept, C-VLAN out of range → drop | High | `xdp/devmap` cannot run under `BPF_PROG_TEST_RUN`; run `make test-qinq-e2e` (root + veth, not in `make test`) |
 | BPF STP | XDP | BPDU pass-through failure | Unit | BPDU forward, non-BPDU block in STP state | Medium | Existing unit tests |
 | BPF rate_limiter | XDP | Over-limit pass-through | Unit | Rate enforcement, burst, token bucket refill | Medium | Existing unit tests |
 | BPF source_guard | XDP | IP/MAC spoof pass | Unit | Valid binding, spoofed MAC, spoofed IP | Medium | Existing unit tests |

@@ -87,7 +87,7 @@ MODULE_OBJS = $(patsubst $(MODULES_DIR)/%.bpf.c,$(OBJ_DIR)/%.bpf.o,$(wildcard $(
 DIAG_OBJS = $(patsubst $(DIAG_DIR)/%.bpf.c,$(OBJ_DIR)/%.bpf.o,$(wildcard $(DIAG_DIR)/*.bpf.c))
 ALL_BPF_OBJS = $(CORE_OBJS) $(MODULE_OBJS)
 
-.PHONY: all clean dirs vmlinux help test test-bpf test-ci fuzz integration-test benchmark gen-docs
+.PHONY: all clean dirs vmlinux help test test-bpf test-ci fuzz integration-test benchmark gen-docs test-qinq-e2e
 
 all: dirs $(LOADER) $(HOT_RELOAD) $(VOQD) $(STPD) $(LLDPD) $(LACPD) $(RSWITCHCTL) $(RSPORTCTL) $(RSVLANCTL) $(RSACLCTL) $(RSROUTECTL) $(RSQOSCTL) $(RSFLOWCTL) $(RSNATCTL) $(RSVOQCTL) $(RSTUNNELCTL) $(TELEMETRY) $(EVENT_CONSUMER) $(PACKET_TRACE) $(SFLOW_EXPORT) $(PROMETHEUS_EXPORTER) $(RSDIAG) $(WATCHDOG) $(CONTROLLER) $(AGENT) $(SNMPAGENT) $(MGMTD) $(KILLSWITCH_WATCHDOG) $(ALL_BPF_OBJS)
 	@echo "✓ Build complete"
@@ -593,6 +593,30 @@ $(TEST_EGRESS_QINQ): $(TEST_DIR)/test_egress_qinq.c $(TEST_DIR)/test_packets.h $
 		$(INCLUDES) $(CLANG_BPF_SYS_INCLUDES) $(USER_INCLUDES) \
 		-o $@ $< $(RS_LOG_OBJ) $(LIBBPF_LIBS) -lelf -lz
 
+# ── egress_qinq devmap-redirect data-plane test (root + veth, NOT in `make test`) ──
+# xdp/devmap programs cannot run under BPF_PROG_TEST_RUN, so this drives a real
+# frame through bpf_redirect_map -> egress_qinq_xdp inside an unshared netns.
+TEST_INTEG_DIR = ./test/integration
+TEST_QINQ_E2E = $(BUILD_DIR)/test_qinq_egress_redirect
+TEST_QINQ_E2E_SHIM = $(BUILD_DIR)/qinq_redirect_ingress.bpf.o
+
+$(TEST_QINQ_E2E_SHIM): $(TEST_INTEG_DIR)/qinq_redirect_ingress.bpf.c
+	@echo "  CC [BPF]  $@"
+	@$(CLANG) -g -O2 -target bpf -D__TARGET_ARCH_$(ARCH) \
+		$(LIBBPF_UAPI_INCLUDES) $(LIBBPF_INCLUDES) $(CLANG_BPF_SYS_INCLUDES) \
+		-c $< -o $@
+	@$(LLVM_STRIP) -g $@
+
+$(TEST_QINQ_E2E): $(TEST_INTEG_DIR)/test_qinq_egress_redirect.c $(TEST_DIR)/test_packets.h
+	@echo "  CC [TEST] $@"
+	@$(CLANG) -g -O2 -D__TARGET_ARCH_$(ARCH) \
+		$(INCLUDES) $(CLANG_BPF_SYS_INCLUDES) $(USER_INCLUDES) \
+		-o $@ $< $(LIBBPF_LIBS) -lelf -lz
+
+test-qinq-e2e: $(TEST_QINQ_E2E) $(TEST_QINQ_E2E_SHIM) $(OBJ_DIR)/egress_qinq.bpf.o
+	@echo "Running egress_qinq devmap redirect data-plane test (requires root + veth)"
+	@bash $(TEST_INTEG_DIR)/run_qinq_e2e.sh
+
 $(TEST_PROFILE_PARSER): $(TEST_DIR)/test_profile_parser.c $(USER_DIR)/loader/profile_parser.c $(RS_LOG_OBJ)
 	@echo "  CC [TEST] $@"
 	@$(CLANG) -g -O2 -D__TARGET_ARCH_$(ARCH) \
@@ -769,3 +793,4 @@ help:
 	@echo "  make              # Build everything"
 	@echo "  make vmlinux      # Generate vmlinux.h first time"
 	@echo "  make clean all    # Clean rebuild"
+	@echo "  make test-qinq-e2e # egress_qinq real devmap redirect test (root + veth, not in 'make test')"
