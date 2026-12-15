@@ -1,4 +1,4 @@
-# API Reference
+# API Reference (Superseded by docs/spec/en/03; see note at end)
 
 Complete API reference for rSwitch module developers, integrators, and operators. This document covers all public interfaces across three API layers.
 
@@ -578,3 +578,8 @@ The loader checks `rs_module_desc.abi_version` against `RS_ABI_VERSION` at load 
 - [CO-RE_Guide.md](./CO-RE_Guide.md) — Cross-kernel portability
 - [Configuration](../deployment/Configuration.md) — YAML profile format details
 - [CLI_Reference](../usage/CLI_Reference.md) — CLI usage examples
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [03 EN](../spec/en/03-ABI-AND-MODULE-INTERFACE.md) · [03 中文](../spec/zh-CN/03-ABI-AND-MODULE-INTERFACE.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

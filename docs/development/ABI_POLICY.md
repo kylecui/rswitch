@@ -1,4 +1,4 @@
-# ABI Stability Policy
+# ABI Stability Policy (Superseded by docs/spec/en/03; see note at end)
 
 **Applies to**: rSwitch ABI v2.0+
 **Last updated**: 2026-12-15
@@ -297,3 +297,8 @@ If the loader rejects your module with "ABI major mismatch":
 - [API Reference](API_Reference.md) — Full API documentation
 - [ABI Migration v1→v2](ABI_Migration_v1_to_v2.md) — Step-by-step upgrade guide from ABI v1.0 to v2.0
 - Header: [`rswitch_abi.h`](../../sdk/include/rswitch_abi.h) — Canonical ABI definitions
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [03 EN](../spec/en/03-ABI-AND-MODULE-INTERFACE.md) · [03 中文](../spec/zh-CN/03-ABI-AND-MODULE-INTERFACE.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

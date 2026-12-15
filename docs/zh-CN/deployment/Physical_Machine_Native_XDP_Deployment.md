@@ -1,4 +1,4 @@
-# 物理机 Native XDP 部署与运维手册
+# 物理机 Native XDP 部署与运维手册（已由 docs/spec/zh-CN/08 取代，见文末说明）
 
 > 适用对象：首次在实体设备上部署 rSwitch 的开发、测试、运维人员。
 >
@@ -480,3 +480,8 @@ sudo ip netns exec rswitch-mgmt ip route add default via 10.174.1.254
   - systemd 依赖服务 wiring 正确
 
 少任何一个条件，现场体验都会非常差，而且容易误判成“转发表错误”或“native XDP 不可用”。
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [08 EN](../../spec/en/08-DEPLOYMENT-AND-OPERATIONS.md) · [08 中文](../../spec/zh-CN/08-DEPLOYMENT-AND-OPERATIONS.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../../spec/SUPERSEDED_MAP.md)

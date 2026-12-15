@@ -1,4 +1,4 @@
-# NIC Configuration
+# NIC Configuration (Superseded by docs/spec/en/08; see note at end)
 
 rSwitch operates at the XDP layer, which runs in the NIC driver before packets reach the Linux network stack. This requires specific NIC configuration.
 
@@ -220,3 +220,8 @@ Warning: Failed to enable promiscuous mode on ens35
 - [Installation](Installation.md) — build from source
 - [VOQd Setup](VOQd_Setup.md) — AF_XDP requirements
 - [Troubleshooting](../usage/Troubleshooting.md) — general troubleshooting
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [08 EN](../spec/en/08-DEPLOYMENT-AND-OPERATIONS.md) · [08 中文](../spec/zh-CN/08-DEPLOYMENT-AND-OPERATIONS.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

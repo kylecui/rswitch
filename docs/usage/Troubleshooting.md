@@ -1,4 +1,4 @@
-# Troubleshooting
+# Troubleshooting (Superseded by docs/spec/en/10; see note at end)
 
 Common issues and solutions when running rSwitch.
 
@@ -274,3 +274,8 @@ sudo bpftool prog list | grep rswitch  # Should return empty
 - [Quick Start](Quick_Start.md) — basic setup
 - [NIC Configuration](../deployment/NIC_Configuration.md) — NIC-specific requirements
 - [VOQd Setup](../deployment/VOQd_Setup.md) — VOQd troubleshooting
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [10 EN](../spec/en/10-TROUBLESHOOTING-AND-KNOWN-ISSUES.md) · [10 中文](../spec/zh-CN/10-TROUBLESHOOTING-AND-KNOWN-ISSUES.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

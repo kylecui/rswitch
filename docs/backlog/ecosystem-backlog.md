@@ -1,4 +1,4 @@
-# Ecosystem Backlog — Community, Orchestration & Enterprise
+# Ecosystem Backlog — Community, Orchestration & Enterprise (Superseded by docs/spec/en/12; see note at end)
 
 > **Scope**: Module marketplace, multi-switch orchestration, intent-based networking, monitoring integrations, and production hardening.
 >
@@ -359,3 +359,8 @@ intents:
 
 *Last updated: 2026-03-10*
 *Related: [Architecture](../development/Architecture.md) · [Platform Backlog](platform-backlog.md) · [API Backlog](api-backlog.md) · [Product Backlog](product-backlog.md)*
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [12 EN](../spec/en/12-AUX-XDP-HOOKS-AND-EXTENSIONS.md) · [12 中文](../spec/zh-CN/12-AUX-XDP-HOOKS-AND-EXTENSIONS.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

@@ -1,4 +1,4 @@
-# QinQ Optional Modules
+# QinQ Optional Modules (Superseded by docs/spec/en/11; see note at end)
 
 QinQ (IEEE 802.1ad, "Q-in-Q") stacks a service VLAN (S-VLAN) outside a customer VLAN (C-VLAN). In rSwitch it is implemented as **two optional modules** rather than a single monolithic VLAN module:
 
@@ -180,3 +180,8 @@ Ingress validates double-tagged frames, translates the customer C-VLAN and pushe
 - **No test coverage for the new behaviour.** A non-default TPID, ingress and egress translation entries, and the PCP/DEI carry-through are not exercised by any test, and the profile keys and `rsvlanctl` commands above have no test cases yet.
 
 These items track against Product Backlog 1.1 in `docs/backlog/product-backlog.md`.
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [11 EN](../spec/en/11-QINQ-MODULE.md) · [11 中文](../spec/zh-CN/11-QINQ-MODULE.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

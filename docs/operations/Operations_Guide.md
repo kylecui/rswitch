@@ -1,4 +1,4 @@
-# Operations Guide
+# Operations Guide (Superseded by docs/spec/en/08; see note at end)
 
 Day-to-day operational procedures for running rSwitch in production.
 
@@ -396,3 +396,8 @@ After a kernel update:
 - [Troubleshooting](../usage/Troubleshooting.md) — diagnostic procedures
 - [Performance Tuning](Performance_Tuning.md) — optimization guide
 - [Monitoring Setup](../../monitoring/README.md) — Prometheus and Grafana
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [08 EN](../spec/en/08-DEPLOYMENT-AND-OPERATIONS.md) · [08 中文](../spec/zh-CN/08-DEPLOYMENT-AND-OPERATIONS.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

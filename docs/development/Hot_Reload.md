@@ -1,4 +1,4 @@
-# Hot-Reload Architecture
+# Hot-Reload Architecture (Superseded by docs/spec/en/04; see note at end)
 
 > **Status**: Implemented in rSwitch v2.0 (`user/reload/hot_reload.c`, 1100+ lines).
 >
@@ -173,3 +173,8 @@ This means reloading changes which program runs at a slot, not where the slot is
 ---
 
 *See also: [Module Developer Guide](Module_Developer_Guide.md) · [ABI Policy](ABI_POLICY.md) · [Platform Architecture](Platform_Architecture.md)*
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [04 EN](../spec/en/04-CONTROL-PLANE-MAPS-AND-LIFECYCLE.md) · [04 中文](../spec/zh-CN/04-CONTROL-PLANE-MAPS-AND-LIFECYCLE.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

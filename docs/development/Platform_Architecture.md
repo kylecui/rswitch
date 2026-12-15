@@ -1,4 +1,4 @@
-# rSwitch Platform Architecture
+# rSwitch Platform Architecture (Superseded by docs/spec/en/01; see note at end)
 
 **A Reconfigurable Network Device Platform Built on XDP/eBPF**
 
@@ -931,3 +931,8 @@ rswitch/
 - [BPF_Map_Sharing_Patterns.md](../paperwork/BPF_Map_Sharing_Patterns.md)
 - [Event_Bus_Architecture.md](../paperwork/Event_Bus_Architecture.md)
 - [VOQd_State_Machine_Architecture.md](../paperwork/VOQd_State_Machine_Architecture.md)
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [01 EN](../spec/en/01-OVERALL-ARCHITECTURE.md) · [01 中文](../spec/zh-CN/01-OVERALL-ARCHITECTURE.md) · [02 EN](../spec/en/02-DATA-PLANE-XDP-PIPELINE.md) · [02 中文](../spec/zh-CN/02-DATA-PLANE-XDP-PIPELINE.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)
