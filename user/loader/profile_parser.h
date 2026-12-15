@@ -45,6 +45,10 @@ struct rs_profile_port {
     int s_vlan;
     int c_vlan_start;
     int c_vlan_end;
+    /* QinQ outer (S-tag) TPID: 0 = default 0x88A8; otherwise one of 0x88A8,
+     * 0x9100, 0x9200 (0x8100 and anything else is rejected at parse time).
+     * Accepted under ports: and port_defaults:. */
+    int outer_tpid;
     uint16_t allowed_vlans[128];
     int allowed_vlan_count;
     uint16_t tagged_vlans[64];
@@ -150,6 +154,22 @@ struct rs_profile_dhcp_snooping {
     int trusted_port_count;
 };
 
+/* Translation entries read from ports: items (c_vlan_translate_in/out). */
+#define RS_MAX_PROFILE_XLATES 2048
+
+/* Same numeric values as enum rs_qinq_xlate_dir (rswitch_qinq_uapi.h). */
+enum rs_profile_xlate_dir {
+    RS_PROFILE_XLATE_INGRESS = 0,   /* wire VID becomes internal VID (qinq) */
+    RS_PROFILE_XLATE_EGRESS  = 1,   /* internal VID becomes wire VID (egress_qinq) */
+};
+
+struct rs_profile_xlate {
+    int port_idx;       /* index into struct rs_profile.ports[] */
+    uint16_t from;      /* VID before translation, 1..4094 */
+    uint16_t to;        /* VID after translation, 1..4094, != from */
+    uint8_t dir;        /* enum rs_profile_xlate_dir */
+};
+
 /* Profile structure */
 struct rs_profile {
     char name[64];
@@ -183,6 +203,12 @@ struct rs_profile {
     /* Port defaults (applied to all interfaces without explicit port config) */
     struct rs_profile_port port_defaults;
     int has_port_defaults;
+
+    /* C-VLAN translation entries of the ports: items. Heap, NULL when empty,
+     * owned by the profile (profile_free); inherited together with ports[]
+     * by profile_merge. */
+    struct rs_profile_xlate *xlates;
+    int xlate_count;
     
     /* VLAN configurations */
     struct rs_profile_vlan *vlans;

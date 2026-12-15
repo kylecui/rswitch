@@ -12,16 +12,21 @@ char _license[] SEC("license") = "GPL";
 
 /*
  * Ingress handling of a QinQ port (vlan_mode == qinq, config in
- * rs_qinq_config_map), keyed on the outer EtherType the dispatcher parsed:
+ * rs_qinq_config_map), keyed on the outer EtherType the dispatcher parsed.
+ * The accepted outer TPID is per port (rs_qinq_tpid_map[ifindex], default
+ * 0x88A8), and both paths run the ingress C-VLAN translation
+ * (rs_qinq_xlate_map, wire -> internal, identity when there is no entry):
  *
- *   Case A  0x88A8 + 0x8100  (already double-tagged)
- *           Validate S-VLAN, C-VLAN range and C-VLAN membership. The frame is
- *           left untouched; only rs_ctx metadata is filled in.
+ *   Case A  configured-TPID S-tag + 0x8100 C-tag  (already double-tagged)
+ *           Validate S-VLAN and the wire C-VLAN range, translate the C-VLAN,
+ *           validate membership of the internal C-VLAN. A translated inner
+ *           VID is rewritten in place; its PCP/DEI bits are kept.
  *
  *   Case B  exactly one 0x8100 tag (vlan_depth == 1, customer C-tagged)
  *           Same admission checks on the C-VLAN, then an outer S-tag
- *           (TPID 0x88A8, VID = s_vlan) is pushed in front of the existing
- *           C-tag. The C-tag itself is preserved byte-for-byte.
+ *           (configured TPID, VID = s_vlan) is pushed in front of the existing
+ *           C-tag. The C-tag PCP/DEI are preserved; only a translated VID
+ *           is rewritten.
  *
  *   Case C  anything else (untagged, VID-0 priority tag, stacked C-tags,
  *           other EtherTypes)
@@ -38,9 +43,41 @@ RS_DECLARE_MODULE(
     "QinQ 802.1ad ingress S-tag push/validate (optional)"
 );
 
+/* Per-port outer (S-tag) TPID. No entry or outer_tpid == 0 means 0x88A8. */
+static __always_inline __u16 qinq_port_tpid(__u32 ifindex)
+{
+    struct rs_qinq_tpid_cfg *cfg = bpf_map_lookup_elem(&rs_qinq_tpid_map, &ifindex);
+
+    if (!cfg || cfg->outer_tpid == 0)
+        return RS_QINQ_TPID_DEFAULT;
+    return cfg->outer_tpid;
+}
+
+/* Ingress C-VLAN translation, wire -> internal. No entry means identity. */
+static __always_inline __u16 qinq_ingress_xlate_c(__u32 ifindex, __u16 wire_c)
+{
+    struct rs_qinq_xlate_key key = {
+        .ifindex = ifindex,
+        .vid     = wire_c,
+        .dir     = RS_QINQ_XLATE_INGRESS,
+        .kind    = RS_QINQ_XLATE_C,
+    };
+    struct rs_qinq_xlate_val *val = bpf_map_lookup_elem(&rs_qinq_xlate_map, &key);
+
+    if (!val)
+        return wire_c;
+    return val->new_vid;
+}
+
+/* New TCI for a tag whose VID becomes new_vid; PCP/DEI (bits 15..12) kept. */
+static __always_inline __be16 qinq_tci_with_vid(__u16 tci, __u16 new_vid)
+{
+    return bpf_htons((__u16)((tci & 0xF000) | (new_vid & 0x0FFF)));
+}
+
 static __always_inline int is_port_in_vlan(struct rs_vlan_members *members,
-                                           __u32 ifindex,
-                                           int tagged)
+                                            __u32 ifindex,
+                                            int tagged)
 {
     if (!members)
         return 0;
@@ -55,8 +92,8 @@ static __always_inline int is_port_in_vlan(struct rs_vlan_members *members,
 }
 
 static __always_inline int validate_vlan_peers(struct xdp_md *xdp_ctx,
-                                               struct rs_ctx *ctx,
-                                               __u16 vlan_id)
+                                                struct rs_ctx *ctx,
+                                                __u16 vlan_id)
 {
     __u16 vlan_key = vlan_id;
     struct rs_vlan_members *members = bpf_map_lookup_elem(&rs_vlan_map, &vlan_key);
@@ -92,30 +129,33 @@ static __always_inline int validate_vlan_peers(struct xdp_md *xdp_ctx,
 
 /*
  * Case B: the customer frame carries a single 802.1Q tag. After the same
- * admission checks as the double-tag path, an S-tag (TPID 0x88A8, VID =
+ * admission checks as the double-tag path (range on the wire C-VLAN,
+ * membership on the internal C-VLAN), an S-tag (per-port TPID, VID =
  * s_vlan) is pushed in front of the C-tag. Technique mirrors
  * egress_add_vlan_tag_with_tpid(): grow headroom by 4, recompute every
  * packet pointer, move the MAC addresses up, write the new tag at 12..15.
- * The C-tag that used to sit at 12..15 now sits at 16..19 and is not touched.
+ * The C-tag that used to sit at 12..15 now sits at 16..19 and is left alone
+ * except for a translated VID (bits 11..0 of its TCI at offset 18).
  *
  * PCP of the pushed S-tag is copied from the customer C-tag. That is the
  * 802.1ad default (S-tag priority = received priority) and keeps ctx->prio
  * meaning "outer tag PCP" exactly as in the double-tag path. ctx->prio is
  * NOT used as the source: at this stage it still holds the port default
  * (the vlan module skips QinQ ports), which may be the 0xFF "unclassified"
- * sentinel.
+ * sentinel. ctx->ecn is left untouched: it keeps the dispatcher's IP ECN.
  *
  * ctx->modified is deliberately left alone: egress_vlan treats modified==1
  * as "routed by the route module" and then skips the VLAN isolation check.
  */
 static __always_inline int qinq_push_stag(struct xdp_md *xdp_ctx,
-                                          struct rs_ctx *ctx,
-                                          struct rs_qinq_config *qinq_cfg)
+                                           struct rs_ctx *ctx,
+                                           struct rs_qinq_config *qinq_cfg,
+                                           __u16 tpid)
 {
     void *data = (void *)(long)xdp_ctx->data;
     void *data_end = (void *)(long)xdp_ctx->data_end;
     unsigned char *p;
-    __u16 c_vlan, c_tci, s_tci;
+    __u16 c_vlan, internal_c, c_tci, s_tci;
     __u8 pcp;
     int i;
 
@@ -133,7 +173,9 @@ static __always_inline int qinq_push_stag(struct xdp_md *xdp_ctx,
         return XDP_DROP;
     }
 
-    if (validate_vlan_peers(xdp_ctx, ctx, c_vlan) < 0)
+    internal_c = qinq_ingress_xlate_c(ctx->ifindex, c_vlan);
+
+    if (validate_vlan_peers(xdp_ctx, ctx, internal_c) < 0)
         return XDP_DROP;
 
     /* C-tag TCI sits at offset 14 of the unmodified frame, right behind the
@@ -163,12 +205,15 @@ static __always_inline int qinq_push_stag(struct xdp_md *xdp_ctx,
     for (i = 0; i < 12; i++)
         p[i] = p[i + 4];
 
-    *(__u16 *)(p + 12) = bpf_htons(ETH_P_8021AD);
+    *(__u16 *)(p + 12) = bpf_htons(tpid);
     *(__u16 *)(p + 14) = bpf_htons(s_tci);
 
-    ctx->ingress_vlan = c_vlan;
+    if (internal_c != c_vlan)
+        *(__be16 *)(p + 18) = qinq_tci_with_vid(c_tci, internal_c);
+
+    ctx->ingress_vlan = internal_c;
     ctx->layers.vlan_ids[0] = qinq_cfg->s_vlan;
-    ctx->layers.vlan_ids[1] = c_vlan;
+    ctx->layers.vlan_ids[1] = internal_c;
     ctx->layers.vlan_depth = 2;
     ctx->prio = pcp;
 
@@ -181,22 +226,22 @@ static __always_inline int qinq_push_stag(struct xdp_md *xdp_ctx,
     if (ctx->layers.payload_offset != 0)
         ctx->layers.payload_offset += 4;
 
-    rs_debug("QinQ ingress push: port=%d svlan=%u cvlan=%u pcp=%u",
-             ctx->ifindex, qinq_cfg->s_vlan, c_vlan, pcp);
+    rs_debug("QinQ ingress push: port=%d tpid=0x%04x svlan=%u cvlan=%u->%u pcp=%u",
+             ctx->ifindex, tpid, qinq_cfg->s_vlan, c_vlan, internal_c, pcp);
 
     RS_TAIL_CALL_NEXT(xdp_ctx, ctx);
     return XDP_DROP;
 }
 
 static __always_inline int process_qinq_ingress(struct xdp_md *xdp_ctx,
-                                                struct rs_ctx *ctx)
+                                                 struct rs_ctx *ctx)
 {
     void *data = (void *)(long)xdp_ctx->data;
     void *data_end = (void *)(long)xdp_ctx->data_end;
     struct ethhdr *eth = data;
     struct rs_qinq_config *qinq_cfg;
     __u32 ifindex = ctx->ifindex;
-    __u16 eth_proto;
+    __u16 eth_proto, tpid;
 
     struct rs_vlan_hdr {
         __be16 h_vlan_TCI;
@@ -214,16 +259,19 @@ static __always_inline int process_qinq_ingress(struct xdp_md *xdp_ctx,
         return XDP_DROP;
     }
 
+    tpid = qinq_port_tpid(ifindex);
     eth_proto = bpf_ntohs(eth->h_proto);
 
     /* Case B: exactly one 802.1Q tag = customer C-tagged frame. */
     if (eth_proto == ETH_P_8021Q && ctx->layers.vlan_depth == 1)
-        return qinq_push_stag(xdp_ctx, ctx, qinq_cfg);
+        return qinq_push_stag(xdp_ctx, ctx, qinq_cfg, tpid);
 
     /* Case C: untagged, VID-0 priority tag, stacked C-tags or any other
-     * EtherType. Only pre-tagged 0x88A8 frames continue to Case A. */
-    if (eth_proto != ETH_P_8021AD) {
-        rs_debug("QinQ port %d received untagged/non-802.1ad frame", ctx->ifindex);
+     * EtherType. Only pre-tagged frames carrying the port's S-TPID continue
+     * to Case A. */
+    if (eth_proto != tpid) {
+        rs_debug("QinQ port %d received frame with outer proto 0x%04x, expected S-TPID 0x%04x",
+                 ctx->ifindex, eth_proto, tpid);
         ctx->error = RS_ERROR_INVALID_VLAN;
         RS_RECORD_DROP(xdp_ctx, ctx, RS_DROP_VLAN_FILTER);
         return XDP_DROP;
@@ -247,7 +295,7 @@ static __always_inline int process_qinq_ingress(struct xdp_md *xdp_ctx,
     __u16 outer_tci = bpf_ntohs(outer->h_vlan_TCI);
     __u16 inner_tci = bpf_ntohs(inner->h_vlan_TCI);
     __u16 s_vlan = outer_tci & 0x0FFF;
-    __u16 c_vlan = inner_tci & 0x0FFF;
+    __u16 wire_c = inner_tci & 0x0FFF;
 
     if (s_vlan != qinq_cfg->s_vlan) {
         rs_debug("QinQ port %d S-VLAN mismatch: got=%u cfg=%u",
@@ -257,26 +305,33 @@ static __always_inline int process_qinq_ingress(struct xdp_md *xdp_ctx,
         return XDP_DROP;
     }
 
-    if (c_vlan < qinq_cfg->c_vlan_start || c_vlan > qinq_cfg->c_vlan_end) {
+    /* The C-VLAN range is checked on the wire VID. */
+    if (wire_c < qinq_cfg->c_vlan_start || wire_c > qinq_cfg->c_vlan_end) {
         rs_debug("QinQ port %d C-VLAN %u outside allowed range %u-%u",
-                 ctx->ifindex, c_vlan, qinq_cfg->c_vlan_start, qinq_cfg->c_vlan_end);
+                 ctx->ifindex, wire_c, qinq_cfg->c_vlan_start, qinq_cfg->c_vlan_end);
         ctx->error = RS_ERROR_INVALID_VLAN;
         RS_RECORD_DROP(xdp_ctx, ctx, RS_DROP_VLAN_FILTER);
         return XDP_DROP;
     }
 
-    if (validate_vlan_peers(xdp_ctx, ctx, c_vlan) < 0)
+    /* Membership is checked on the internal (translated) C-VLAN. */
+    __u16 internal_c = qinq_ingress_xlate_c(ifindex, wire_c);
+
+    if (validate_vlan_peers(xdp_ctx, ctx, internal_c) < 0)
         return XDP_DROP;
 
-    ctx->ingress_vlan = c_vlan;
+    if (internal_c != wire_c)
+        inner->h_vlan_TCI = qinq_tci_with_vid(inner_tci, internal_c);
+
+    ctx->ingress_vlan = internal_c;
     ctx->layers.vlan_ids[0] = s_vlan;
-    ctx->layers.vlan_ids[1] = c_vlan;
+    ctx->layers.vlan_ids[1] = internal_c;
     ctx->layers.vlan_depth = 2;
 
     ctx->prio = (outer_tci >> 13) & 0x07;
-    ctx->ecn = ((outer_tci >> 12) & 0x01) ? 0x03 : 0x00;
 
-    rs_debug("QinQ ingress pass: port=%d svlan=%u cvlan=%u", ctx->ifindex, s_vlan, c_vlan);
+    rs_debug("QinQ ingress pass: port=%d tpid=0x%04x svlan=%u cvlan=%u->%u",
+             ctx->ifindex, tpid, s_vlan, wire_c, internal_c);
 
     RS_TAIL_CALL_NEXT(xdp_ctx, ctx);
     return XDP_DROP;

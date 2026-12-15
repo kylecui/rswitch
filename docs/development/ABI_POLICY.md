@@ -1,7 +1,7 @@
 # ABI Stability Policy
 
 **Applies to**: rSwitch ABI v2.0+
-**Last updated**: 2026-03-24
+**Last updated**: 2026-12-15
 
 This document defines the stability contract for rSwitch's module ABI. It governs how changes are classified, communicated, and enforced.
 
@@ -24,9 +24,10 @@ The loader (`rswitch_loader`), registry, and hot-reload daemon all enforce ABI c
 Module ABI    Platform ABI    Result
 ─────────────────────────────────────
 1.x           2.x             REJECTED  (major mismatch; loader refuses to proceed)
-2.0           2.1             ACCEPTED  (older minor OK; debug note logged)
-2.1           2.0             REJECTED  (module requires newer minor; loader refuses to proceed)
-2.1           2.1             ACCEPTED  (exact match)
+2.0           2.2             ACCEPTED  (older minor OK; debug note logged)
+2.1           2.2             ACCEPTED  (older minor OK; debug note logged)
+2.2           2.1             REJECTED  (module requires newer minor; loader refuses to proceed)
+2.2           2.2             ACCEPTED  (exact match)
 3.0           2.x             REJECTED  (major mismatch; loader refuses to proceed)
 ```
 
@@ -48,10 +49,10 @@ To let external tools, control-plane daemons, and downstream integrations probe 
 /* Defined in sdk/include/rswitch_abi.h (frozen at 48 bytes for ABI v2.x) */
 struct rs_abi_meta {
     __u32 abi_major;        /* RS_ABI_VERSION_MAJOR (e.g. 2) */
-    __u32 abi_minor;        /* RS_ABI_VERSION_MINOR (e.g. 1) */
+    __u32 abi_minor;        /* RS_ABI_VERSION_MINOR (e.g. 2) */
     __u32 capabilities;     /* Bitmask of RS_CAP_* bits */
     __u32 reserved;         /* Written as 0; readers must ignore */
-    char  version[32];      /* NUL-terminated string (e.g. "rswitch 2.1") */
+    char  version[32];      /* NUL-terminated string (e.g. "rswitch 2.2") */
 };
 ```
 
@@ -67,12 +68,25 @@ Capability bits are append-only within a major ABI version; assigned bits never 
 | 3 | `RS_CAP_AUX_XDP_HOOKS` | `0x08` (`1u << 3`) | Profile `aux_xdp_hooks` auxiliary XDP attachments |
 | 4 | `RS_CAP_OBS_OPT_OUT` | `0x10` (`1u << 4`) | Build-time `RS_NO_OBS_MAPS` observability opt-out |
 | 5 | `RS_CAP_FAILCLOSED_TAILCALL` | `0x20` (`1u << 5`) | Fail-closed `RS_TAIL_CALL_NEXT_OR_DROP` / `RS_TAIL_CALL_EGRESS_OR_DROP` macros |
+| 6 | `RS_CAP_QINQ_TPID` | `0x40` (`1u << 6`) | Per-port QinQ outer TPID via `rs_qinq_tpid_map` (default `0x88A8`, selectable `0x9100` / `0x9200`) |
+| 7 | `RS_CAP_QINQ_CVID_XLATE` | `0x80` (`1u << 7`) | Per-port QinQ customer C-VLAN translation, ingress and egress, via `rs_qinq_xlate_map` |
+| 8 | `RS_CAP_QINQ_INNER_PCP_DEI` | `0x100` (`1u << 8`) | Egress QinQ keeps the inner C-tag PCP/DEI and the outer DEI of the received frame |
 
-On ABI v2.1, `RS_CAPS_IMPLEMENTED` sets bits 0–5 (`0x3f`). Inspect at runtime with:
+On ABI v2.2, `RS_CAPS_IMPLEMENTED` sets bits 0–8 (`0x1ff`). Inspect at runtime with:
 
 ```bash
 sudo bpftool map dump pinned /sys/fs/bpf/rs_meta
 ```
+
+#### Additive QinQ maps (ABI v2.2)
+
+The QinQ capabilities are backed by two new pinned maps owned by the `qinq` ingress module: `rs_qinq_tpid_map` (`ifindex` → `struct rs_qinq_tpid_cfg`) and `rs_qinq_xlate_map` (`struct rs_qinq_xlate_key` → `struct rs_qinq_xlate_val`). Both key and value types live in the shared header `sdk/include/rswitch_qinq_uapi.h`. The addition is purely additive:
+
+- No existing struct changes size or field offsets: `rs_ctx`, `rs_layers`, `rs_qinq_config` and `rs_abi_meta` are untouched.
+- No `pad` or `reserved` field is repurposed. `struct rs_qinq_config.pad` keeps its meaning (padding, write 0).
+- Absent entries keep the pre-2.2 behaviour: a port without a TPID entry uses `0x88A8`, and a C-VLAN without a translation entry is forwarded unchanged.
+
+See [QinQ Optional Modules](QinQ_Module.md) for the data-path behaviour.
 
 ---
 
@@ -237,6 +251,7 @@ ABI 3.0  — RS_FLAG_FOO removed, RS_FLAG_BAR is now the only option
 
 | Version | Date | Changes |
 |---------|------|---------|
+| **2.2** | 2026-12 | Added capability bits 6–8: `RS_CAP_QINQ_TPID` (per-port QinQ outer TPID `0x88A8`/`0x9100`/`0x9200`), `RS_CAP_QINQ_CVID_XLATE` (per-port C-VLAN translation, ingress and egress), `RS_CAP_QINQ_INNER_PCP_DEI` (egress carries the inner C-tag PCP/DEI); `RS_CAPS_IMPLEMENTED` = `0x1ff`. Additive QinQ maps `rs_qinq_tpid_map` and `rs_qinq_xlate_map` with shared UAPI header `rswitch_qinq_uapi.h`. Core parser now recognises `0x9100`/`0x9200` as VLAN TPIDs. No struct layout change and no new `rs_ctx.reserved` allocation; no pad/reserved field repurposed |
 | **2.1** | 2026-04 | Partitioned `rs_ctx.reserved[16]`: `reserved[0..11]` (bytes 0–47) for USER/downstream scratch, `reserved[12..15]` (bytes 48–63) for CORE observability (`RS_CTX_PIPELINE_ID`, `RS_CTX_PROFILE_ID`, `RS_CTX_OBS_BURST_USED`, `RS_CTX_OBS_FLOW_HASH`); added `RS_DROP_UNHANDLED = 101`; added compile-time `rs_ctx` layout assertions; added runtime ABI/capability discovery map `rs_meta` (`/sys/fs/bpf/rs_meta`, `struct rs_abi_meta`, `RS_CAP_*` bits) and explicit load-time ABI version negotiation in `rswitch_loader` |
 | **2.0** | 2026-03 | `rs_ctx.reserved` expanded 16→64 bytes; `RS_FLAG_MAY_REDIRECT` added; user stage ranges (200-299, 400-499); user event range (0x1000-0x7FFF); major bump from 1.0 |
 | **1.0** | 2025-12 | Initial ABI: `rs_ctx` with 16-byte reserved area, 6 capability flags, core stage ranges only |

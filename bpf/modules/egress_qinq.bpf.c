@@ -18,6 +18,90 @@ RS_DECLARE_MODULE(
     "QinQ 802.1ad egress double-tag push/pop (optional module)"
 );
 
+/* Wire tags as found before the pop, for PCP/DEI carry-through. */
+struct rs_qinq_wire_tags {
+    __u16 inner_tci;      /* TCI of the innermost tag; valid when inner_present */
+    __u8  inner_present;
+    __u8  outer_dei;      /* DEI of the outer tag, 0 when untagged */
+};
+
+/* Per-port outer (S-tag) TPID. No entry or outer_tpid == 0 means 0x88A8. */
+static __always_inline __u16 egress_qinq_tpid(__u32 egress_ifindex)
+{
+    struct rs_qinq_tpid_cfg *cfg = bpf_map_lookup_elem(&rs_qinq_tpid_map, &egress_ifindex);
+
+    if (!cfg || cfg->outer_tpid == 0)
+        return RS_QINQ_TPID_DEFAULT;
+    return cfg->outer_tpid;
+}
+
+/* Egress C-VLAN translation, internal -> wire. No entry means identity. */
+static __always_inline __u16 egress_qinq_xlate_c(__u32 egress_ifindex, __u16 canonical_c)
+{
+    struct rs_qinq_xlate_key key = {
+        .ifindex = egress_ifindex,
+        .vid     = canonical_c,
+        .dir     = RS_QINQ_XLATE_EGRESS,
+        .kind    = RS_QINQ_XLATE_C,
+    };
+    struct rs_qinq_xlate_val *val = bpf_map_lookup_elem(&rs_qinq_xlate_map, &key);
+
+    if (!val)
+        return canonical_c;
+    return val->new_vid;
+}
+
+/*
+ * Snapshot the tags on the wire before anything is popped:
+ *   12: ethertype   14: tag1 TCI   16: tag1 encapsulated proto   18: tag2 TCI
+ * A lone 0x8100 tag is a customer C-tag (the inner tag); a lone S-TPID tag
+ * has no inner tag. Returns -1 on a truncated tag, which the pop would
+ * reject as well.
+ */
+static __always_inline int egress_snapshot_tags(struct xdp_md *ctx,
+                                                 struct rs_qinq_wire_tags *tags)
+{
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    __be16 outer_proto, tag1_proto;
+    __u16 tag1_tci;
+
+    tags->inner_tci = 0;
+    tags->inner_present = 0;
+    tags->outer_dei = 0;
+
+    if (data + 14 > data_end)
+        return -1;
+
+    outer_proto = *(__be16 *)(data + 12);
+    if (!proto_is_vlan(outer_proto))
+        return 0;
+
+    if (data + 18 > data_end)
+        return -1;
+
+    tag1_tci = bpf_ntohs(*(__be16 *)(data + 14));
+    tag1_proto = *(__be16 *)(data + 16);
+
+    if (!proto_is_vlan(tag1_proto)) {
+        if (outer_proto == bpf_htons(ETH_P_8021Q)) {
+            tags->inner_tci = tag1_tci;
+            tags->inner_present = 1;
+        } else {
+            tags->outer_dei = (tag1_tci >> 12) & 0x01;
+        }
+        return 0;
+    }
+
+    if (data + 20 > data_end)
+        return -1;
+
+    tags->inner_tci = bpf_ntohs(*(__be16 *)(data + 18));
+    tags->inner_present = 1;
+    tags->outer_dei = (tag1_tci >> 12) & 0x01;
+    return 0;
+}
+
 static __always_inline int egress_remove_vlan_tag(struct xdp_md *ctx)
 {
     barrier_var(ctx);
@@ -28,8 +112,7 @@ static __always_inline int egress_remove_vlan_tag(struct xdp_md *ctx)
     if ((void *)(eth + 1) > data_end)
         return -1;
 
-    if (bpf_ntohs(eth->h_proto) != ETH_P_8021Q &&
-        bpf_ntohs(eth->h_proto) != ETH_P_8021AD)
+    if (!proto_is_vlan(eth->h_proto))
         return 0;
 
     if (vlan_tag_pop(ctx, eth) < 0) {
@@ -51,14 +134,15 @@ static __always_inline int egress_packet_is_vlan_tagged(struct xdp_md *ctx)
     if ((void *)(eth + 1) > data_end)
         return 0;
 
-    return bpf_ntohs(eth->h_proto) == ETH_P_8021Q ||
-           bpf_ntohs(eth->h_proto) == ETH_P_8021AD;
+    return proto_is_vlan(eth->h_proto);
 }
 
+/* TCI = [PCP:3][DEI:1][VID:12] under the given TPID. */
 static __always_inline int egress_add_vlan_tag_with_tpid(struct xdp_md *ctx,
-                                                          __u16 vlan_id,
-                                                          __u8 pcp,
-                                                          __u16 tpid)
+                                                           __u16 vlan_id,
+                                                           __u8 pcp,
+                                                           __u8 dei,
+                                                           __u16 tpid)
 {
     barrier_var(ctx);
     void *data = (void *)(long)ctx->data;
@@ -66,7 +150,7 @@ static __always_inline int egress_add_vlan_tag_with_tpid(struct xdp_md *ctx,
     struct ethhdr *eth = data;
     struct ethhdr eth_cpy;
     struct vlan_hdr *vhdr;
-    __u16 tci = ((__u16)(pcp & 0x07) << 13) | (vlan_id & 0x0FFF);
+    __u16 tci = ((__u16)(pcp & 0x07) << 13) | ((__u16)(dei & 0x01) << 12) | (vlan_id & 0x0FFF);
 
     if ((void *)(eth + 1) > data_end)
         return -1;
@@ -98,17 +182,27 @@ static __always_inline int egress_add_vlan_tag_with_tpid(struct xdp_md *ctx,
 }
 
 static __always_inline int egress_process_qinq(struct xdp_md *ctx,
-                                               struct rs_ctx *rs_ctx,
-                                               __u32 egress_ifindex,
-                                               __u16 c_vlan)
+                                                struct rs_ctx *rs_ctx,
+                                                __u32 egress_ifindex,
+                                                __u16 c_vlan)
 {
     struct rs_qinq_config *qcfg = bpf_map_lookup_elem(&rs_qinq_config_map, &egress_ifindex);
+    struct rs_qinq_wire_tags tags;
     __u8 pcp = rs_ctx->prio;
+    __u8 inner_pcp, inner_dei;
+    __u16 tpid, wire_c;
 
     if (!qcfg)
         return -1;
 
-    if (c_vlan < qcfg->c_vlan_start || c_vlan > qcfg->c_vlan_end)
+    if (egress_snapshot_tags(ctx, &tags) < 0)
+        return -1;
+
+    tpid = egress_qinq_tpid(egress_ifindex);
+
+    /* The C-VLAN range applies to the wire VID, i.e. after translation. */
+    wire_c = egress_qinq_xlate_c(egress_ifindex, c_vlan);
+    if (wire_c < qcfg->c_vlan_start || wire_c > qcfg->c_vlan_end)
         return -1;
 
     if (egress_packet_is_vlan_tagged(ctx)) {
@@ -120,14 +214,19 @@ static __always_inline int egress_process_qinq(struct xdp_md *ctx,
         }
     }
 
-    if (egress_add_vlan_tag_with_tpid(ctx, c_vlan, pcp, ETH_P_8021Q) < 0)
+    /* The inner C-tag carries the customer PCP/DEI when the frame had an
+     * inner tag; otherwise its PCP follows the packet priority, DEI = 0. */
+    inner_pcp = tags.inner_present ? ((tags.inner_tci >> 13) & 0x07) : (pcp & 0x07);
+    inner_dei = tags.inner_present ? ((tags.inner_tci >> 12) & 0x01) : 0;
+
+    if (egress_add_vlan_tag_with_tpid(ctx, wire_c, inner_pcp, inner_dei, ETH_P_8021Q) < 0)
         return -1;
-    if (egress_add_vlan_tag_with_tpid(ctx, qcfg->s_vlan, pcp, ETH_P_8021AD) < 0)
+    if (egress_add_vlan_tag_with_tpid(ctx, qcfg->s_vlan, pcp, tags.outer_dei, tpid) < 0)
         return -1;
 
     rs_ctx->layers.vlan_depth = 2;
     rs_ctx->layers.vlan_ids[0] = qcfg->s_vlan;
-    rs_ctx->layers.vlan_ids[1] = c_vlan;
+    rs_ctx->layers.vlan_ids[1] = wire_c;
 
     return 0;
 }

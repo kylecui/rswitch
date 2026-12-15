@@ -47,6 +47,8 @@ OPTIONAL_MAPS=(
     "voqd_state_map"
     "qos_config_map"
     "rs_qinq_config_map"   # QinQ modules only: present when qinq/egress_qinq loaded
+    "rs_qinq_tpid_map"     # QinQ: per-port outer TPID (qinq module)
+    "rs_qinq_xlate_map"    # QinQ: C-VLAN translation entries (qinq module)
 )
 
 echo "1. 检查 Core Infrastructure Maps"

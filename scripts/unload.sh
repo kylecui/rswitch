@@ -27,7 +27,8 @@ echo "  Cleaning up rSwitch pinned BPF objects..."
 for map in rs_ctx_map rs_progs rs_port_config_map rs_vlan_map rs_stats_map \
            rs_event_bus rs_mac_table acl_rules acl_rule_order acl_config_map \
            acl_stats mirror_config_map port_mirror_map mirror_stats \
-           voq_ringbuf voqd_state_map qos_config_map rs_qinq_config_map; do
+           voq_ringbuf voqd_state_map qos_config_map rs_qinq_config_map \
+           rs_qinq_tpid_map rs_qinq_xlate_map; do
     if [ -e "/sys/fs/bpf/$map" ]; then
         rm -f "/sys/fs/bpf/$map"
     fi

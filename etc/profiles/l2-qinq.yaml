@@ -12,9 +12,11 @@
 #
 # QinQ behavior in this tree:
 # - Ingress validates customer frames that arrive already double-tagged:
-#   outer TPID 0x88A8 (S-VLAN) plus inner TPID 0x8100 (C-VLAN). It does NOT
-#   push an S-tag onto single-tagged frames yet.
+#   outer TPID 0x88A8 (S-VLAN) plus inner TPID 0x8100 (C-VLAN), and pushes an
+#   S-tag onto frames that carry a single 0x8100 C-tag.
 # - Egress pops existing tags and pushes C-VLAN (0x8100) then S-VLAN (0x88A8).
+# - The outer TPID is per port (default 0x88A8) and the C-VLAN can be
+#   translated per port and direction; see the commented keys below.
 #
 # Use case: Service-provider / carrier Ethernet edge that receives pre-tagged
 # QinQ customer frames and re-emits them with the configured C+S stack.
@@ -59,14 +61,23 @@ port_defaults:
   c_vlan_start: 10
   c_vlan_end: 199
   # c_vlan_range: "10-199"   # alternative to c_vlan_start/c_vlan_end
+  # outer_tpid: 0x9100       # optional S-tag TPID for every port (0x88A8 default; 0x9100/0x9200)
   mac_learning: true
   default_priority: 1
 
 # Per-port overrides (optional). Each QinQ port needs its own S-VLAN and
 # C-VLAN range; ports left out of this list inherit port_defaults above.
+# C-VLAN translation is per port only (not allowed under port_defaults):
+#   c_vlan_translate_in  "from:to,..."  wire VID      -> internal VID (ingress)
+#   c_vlan_translate_out "from:to,..."  internal VID -> wire VID     (egress)
+# Keep the values quoted: YAML 1.1 reads an unquoted pair such as 10:30 as the
+# base-60 integer 630.
 # ports:
 #   - interface: ens34
 #     vlan_mode: qinq
 #     s_vlan: 300
 #     c_vlan_range: "10-99"
+#     outer_tpid: 0x9100
+#     c_vlan_translate_in: "10:100, 11:101"
+#     c_vlan_translate_out: "100:10, 101:11"
 #     mac_learning: true

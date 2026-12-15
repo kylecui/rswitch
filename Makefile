@@ -87,7 +87,7 @@ MODULE_OBJS = $(patsubst $(MODULES_DIR)/%.bpf.c,$(OBJ_DIR)/%.bpf.o,$(wildcard $(
 DIAG_OBJS = $(patsubst $(DIAG_DIR)/%.bpf.c,$(OBJ_DIR)/%.bpf.o,$(wildcard $(DIAG_DIR)/*.bpf.c))
 ALL_BPF_OBJS = $(CORE_OBJS) $(MODULE_OBJS)
 
-.PHONY: all clean dirs vmlinux help test test-bpf test-ci fuzz integration-test benchmark gen-docs test-qinq-e2e
+.PHONY: all clean dirs vmlinux help test test-bpf test-ci fuzz integration-test benchmark gen-docs test-qinq-e2e test-qinq-cli
 
 all: dirs $(LOADER) $(HOT_RELOAD) $(VOQD) $(STPD) $(LLDPD) $(LACPD) $(RSWITCHCTL) $(RSPORTCTL) $(RSVLANCTL) $(RSACLCTL) $(RSROUTECTL) $(RSQOSCTL) $(RSFLOWCTL) $(RSNATCTL) $(RSVOQCTL) $(RSTUNNELCTL) $(TELEMETRY) $(EVENT_CONSUMER) $(PACKET_TRACE) $(SFLOW_EXPORT) $(PROMETHEUS_EXPORTER) $(RSDIAG) $(WATCHDOG) $(CONTROLLER) $(AGENT) $(SNMPAGENT) $(MGMTD) $(KILLSWITCH_WATCHDOG) $(ALL_BPF_OBJS)
 	@echo "✓ Build complete"
@@ -138,7 +138,7 @@ $(OBJ_DIR)/%.bpf.o: $(CORE_DIR)/%.bpf.c $(INCLUDE_DIR)/vmlinux.h $(wildcard $(IN
 		-c $< -o $@
 	@$(LLVM_STRIP) -g $@
 
-$(OBJ_DIR)/%.bpf.o: $(MODULES_DIR)/%.bpf.c $(INCLUDE_DIR)/vmlinux.h $(wildcard $(INCLUDE_DIR)/*.h) $(wildcard $(CORE_DIR)/*.h)
+$(OBJ_DIR)/%.bpf.o: $(MODULES_DIR)/%.bpf.c $(INCLUDE_DIR)/vmlinux.h $(wildcard $(INCLUDE_DIR)/*.h) $(wildcard $(CORE_DIR)/*.h) $(wildcard $(MODULES_DIR)/*.h) $(wildcard $(SDK_INCLUDE_DIR)/*.h)
 	@echo "  CC [BPF]  $@"
 	@$(CLANG) -g -O2 -target bpf -D__TARGET_ARCH_$(ARCH) -DDEBUG \
 		$(INCLUDES) $(CLANG_BPF_SYS_INCLUDES) \
@@ -581,13 +581,13 @@ $(TEST_MIRROR): $(TEST_DIR)/test_mirror.c $(RS_LOG_OBJ)
 		$(INCLUDES) $(CLANG_BPF_SYS_INCLUDES) $(USER_INCLUDES) \
 		-o $@ $< $(RS_LOG_OBJ) $(LIBBPF_LIBS) -lelf -lz
 
-$(TEST_QINQ): $(TEST_DIR)/test_qinq.c $(TEST_DIR)/test_packets.h $(RS_LOG_OBJ)
+$(TEST_QINQ): $(TEST_DIR)/test_qinq.c $(TEST_DIR)/test_packets.h $(SDK_INCLUDE_DIR)/rswitch_qinq_uapi.h $(RS_LOG_OBJ)
 	@echo "  CC [TEST] $@"
 	@$(CLANG) -g -O2 -D__TARGET_ARCH_$(ARCH) \
 		$(INCLUDES) $(CLANG_BPF_SYS_INCLUDES) $(USER_INCLUDES) \
 		-o $@ $< $(RS_LOG_OBJ) $(LIBBPF_LIBS) -lelf -lz
 
-$(TEST_EGRESS_QINQ): $(TEST_DIR)/test_egress_qinq.c $(TEST_DIR)/test_packets.h $(RS_LOG_OBJ)
+$(TEST_EGRESS_QINQ): $(TEST_DIR)/test_egress_qinq.c $(TEST_DIR)/test_packets.h $(SDK_INCLUDE_DIR)/rswitch_qinq_uapi.h $(RS_LOG_OBJ)
 	@echo "  CC [TEST] $@"
 	@$(CLANG) -g -O2 -D__TARGET_ARCH_$(ARCH) \
 		$(INCLUDES) $(CLANG_BPF_SYS_INCLUDES) $(USER_INCLUDES) \
@@ -607,7 +607,7 @@ $(TEST_QINQ_E2E_SHIM): $(TEST_INTEG_DIR)/qinq_redirect_ingress.bpf.c
 		-c $< -o $@
 	@$(LLVM_STRIP) -g $@
 
-$(TEST_QINQ_E2E): $(TEST_INTEG_DIR)/test_qinq_egress_redirect.c $(TEST_DIR)/test_packets.h
+$(TEST_QINQ_E2E): $(TEST_INTEG_DIR)/test_qinq_egress_redirect.c $(TEST_DIR)/test_packets.h $(SDK_INCLUDE_DIR)/rswitch_qinq_uapi.h
 	@echo "  CC [TEST] $@"
 	@$(CLANG) -g -O2 -D__TARGET_ARCH_$(ARCH) \
 		$(INCLUDES) $(CLANG_BPF_SYS_INCLUDES) $(USER_INCLUDES) \
@@ -617,7 +617,13 @@ test-qinq-e2e: $(TEST_QINQ_E2E) $(TEST_QINQ_E2E_SHIM) $(OBJ_DIR)/egress_qinq.bpf
 	@echo "Running egress_qinq devmap redirect data-plane test (requires root + veth)"
 	@bash $(TEST_INTEG_DIR)/run_qinq_e2e.sh
 
-$(TEST_PROFILE_PARSER): $(TEST_DIR)/test_profile_parser.c $(USER_DIR)/loader/profile_parser.c $(RS_LOG_OBJ)
+# rsvlanctl QinQ command smoke test: private mount+net namespace, private bpffs
+# (nothing touches the real /sys/fs/bpf); needs root, bpftool and python3.
+test-qinq-cli: $(RSVLANCTL) $(OBJ_DIR)/qinq.bpf.o
+	@echo "Running rsvlanctl QinQ smoke test (requires root + bpftool)"
+	@bash $(TEST_INTEG_DIR)/test_rsvlanctl_qinq.sh
+
+$(TEST_PROFILE_PARSER): $(TEST_DIR)/test_profile_parser.c $(USER_DIR)/loader/profile_parser.c $(USER_DIR)/loader/profile_parser.h $(RS_LOG_OBJ)
 	@echo "  CC [TEST] $@"
 	@$(CLANG) -g -O2 -D__TARGET_ARCH_$(ARCH) \
 		$(INCLUDES) $(CLANG_BPF_SYS_INCLUDES) $(USER_INCLUDES) -I$(USER_DIR)/loader \
@@ -742,6 +748,7 @@ install-sdk:
 	@install -d $(SDK_INCLUDEDIR)
 	@install -m 644 sdk/include/rswitch_module.h   $(SDK_INCLUDEDIR)/
 	@install -m 644 sdk/include/rswitch_abi.h      $(SDK_INCLUDEDIR)/
+	@install -m 644 sdk/include/rswitch_qinq_uapi.h $(SDK_INCLUDEDIR)/
 	@install -m 644 sdk/include/rswitch_obs.h      $(SDK_INCLUDEDIR)/
 	@install -m 644 sdk/include/rswitch_helpers.h   $(SDK_INCLUDEDIR)/
 	@install -m 644 sdk/include/rswitch_maps.h     $(SDK_INCLUDEDIR)/
@@ -794,3 +801,4 @@ help:
 	@echo "  make vmlinux      # Generate vmlinux.h first time"
 	@echo "  make clean all    # Clean rebuild"
 	@echo "  make test-qinq-e2e # egress_qinq real devmap redirect test (root + veth, not in 'make test')"
+	@echo "  make test-qinq-cli # rsvlanctl QinQ command smoke test (root + bpftool, private netns/bpffs)"

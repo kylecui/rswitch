@@ -156,7 +156,9 @@ struct collect_vlans {
 static __always_inline int proto_is_vlan(__u16 h_proto)
 {
 	return !!(h_proto == bpf_htons(ETH_P_8021Q) ||
-		  h_proto == bpf_htons(ETH_P_8021AD));
+		  h_proto == bpf_htons(ETH_P_8021AD) ||
+		  h_proto == bpf_htons(ETH_P_9100) ||
+		  h_proto == bpf_htons(ETH_P_9200));
 }
 
 static __always_inline int parse_ethhdr_vlan(struct hdr_cursor *nh,
