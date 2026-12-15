@@ -104,6 +104,6 @@ if (!cfg) {
 
 ## 另请参阅
 
-- [模块开发规范](../../sdk/docs/Module_Development_Spec.md)
+- [模块开发规范](../../../sdk/docs/Module_Development_Spec.md)
 - [ABI策略](ABI_POLICY.md) —— 版本控制和兼容性保证
-- [SDK快速入门](../../sdk/docs/SDK_Quick_Start.md) —— 入门指南
+- [SDK快速入门](../../../sdk/docs/SDK_Quick_Start.md) —— 入门指南

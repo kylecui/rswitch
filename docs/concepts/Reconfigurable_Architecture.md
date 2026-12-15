@@ -10,7 +10,7 @@
 
 1. [What is Reconfigurability? / 什么是可重构性？](#1-what-is-reconfigurability--什么是可重构性)
 2. [The Problem with Traditional Switches / 传统交换机的问题](#2-the-problem-with-traditional-switches--传统交换机的问题)
-3. [How rSwitch Solves It / rSwitch如何解决](#3-how-rswitch-solves-it--rswitch-如何解决)
+3. [How rSwitch Solves It / rSwitch如何解决](#3-how-rswitch-solves-it--rswitch如何解决)
 4. [Core Design Principles / 核心设计原则](#4-core-design-principles--核心设计原则)
 5. [Architecture Overview / 架构概览](#5-architecture-overview--架构概览)
 6. [Profile-Driven Configuration / 配置文件驱动](#6-profile-driven-configuration--配置文件驱动)

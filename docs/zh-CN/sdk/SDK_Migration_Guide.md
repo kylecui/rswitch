@@ -273,4 +273,4 @@ rswitch_common.h          ← 旧版全量引入（包含所有内容）
 
 ---
 
-*另请参阅：[SDK快速开始](../../sdk/docs/zh-CN/SDK_Quick_Start.md) · [ABI稳定性策略](../development/ABI_POLICY.md) · [模块开发指南](../development/Module_Developer_Guide.md)*
+*另请参阅：[SDK快速开始](../../../sdk/docs/zh-CN/SDK_Quick_Start.md) · [ABI稳定性策略](../development/ABI_POLICY.md) · [模块开发指南](../development/Module_Developer_Guide.md)*

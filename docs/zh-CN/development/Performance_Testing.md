@@ -168,4 +168,4 @@ RS_TEST(test_perf_my_module)
 
 ---
 
-*另请参阅：[贡献指南](Contributing.md) · [CO-RE指南](CO-RE_Guide.md) · [CI工作流](../../.github/workflows/ci.yml)*
+*另请参阅：[贡献指南](../../development/Contributing.md) · [CO-RE指南](CO-RE_Guide.md) · [CI工作流](../../../.github/workflows/ci.yml)*

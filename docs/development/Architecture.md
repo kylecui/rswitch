@@ -313,7 +313,7 @@ The reconfigurable architecture is designed to evolve into a full Network Fabric
 - Multi-switch orchestration
 - Intent-based networking abstractions
 
-See [Network_Fabric_Design.md](../Network_Fabric_Design.md) for details.
+See [Network_Fabric_Design.md](../archive/Network_Fabric_Design.md) for details.
 
 ---
 

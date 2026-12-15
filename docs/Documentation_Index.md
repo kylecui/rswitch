@@ -30,7 +30,7 @@ Getting started and day-to-day operation guides.
 |----------|------|-------------|
 | [Quick Start](usage/Quick_Start.md) | [快速开始](zh-CN/usage/Quick_Start.md) | Build, run, and verify rSwitch in under 5 minutes |
 | [How To Use](usage/How_To_Use.md) | [使用指南](zh-CN/usage/How_To_Use.md) | Practical usage examples — L2/L3 switching, QoS, firewall, and common workflows |
-| [Scenario Profiles](usage/Scenario_Profiles.md) | | All 18 YAML profiles explained — purpose, module pipeline, and when to use each |
+| [Scenario Profiles](usage/Scenario_Profiles.md) | | All 6 YAML profiles explained — purpose, module pipeline, and when to use each |
 | [CLI Reference](usage/CLI_Reference.md) | [CLI参考](zh-CN/usage/CLI_Reference.md) | Complete reference for `rswitchctl`, `rsvlanctl`, `rsaclctl`, `rsqosctl`, `rsvoqctl` |
 | [Intent Engine](usage/Intent_Engine.md) | | Intent-based networking — translate high-level YAML intents into profiles |
 | [Policy Verification](usage/Policy_Verification.md) | | Policy compliance checking for profiles |

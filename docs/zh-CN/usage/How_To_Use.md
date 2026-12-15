@@ -35,7 +35,7 @@ make clean && make
 
 ## 2. 选择Profile
 
-Profile是 `etc/profiles/` 中的YAML文件，定义了要加载哪些BPF模块以及如何配置端口、VLAN和QoS。有关完整详细信息，请参阅 [场景Profile](Scenario_Profiles.md)。
+Profile是 `etc/profiles/` 中的YAML文件，定义了要加载哪些BPF模块以及如何配置端口、VLAN和QoS。有关完整详细信息，请参阅 [场景Profile](../../usage/Scenario_Profiles.md)。
 
 ```bash
 # 列出可用的 profile
@@ -240,6 +240,6 @@ sudo ./build/rswitch_loader --detach --profile etc/profiles/l2-simple-managed.ya
 ## 另请参阅
 
 - [快速入门](Quick_Start.md) — 最小5分钟设置
-- [场景Profile](Scenario_Profiles.md) — profile参考
+- [场景Profile](../../usage/Scenario_Profiles.md) — profile参考
 - [CLI参考](CLI_Reference.md) — 所有CLI命令
 - [故障排除](Troubleshooting.md) — 常见问题
