@@ -46,6 +46,7 @@ OPTIONAL_MAPS=(
     "voq_ringbuf"
     "voqd_state_map"
     "qos_config_map"
+    "rs_qinq_config_map"   # QinQ modules only: present when qinq/egress_qinq loaded
 )
 
 echo "1. 检查 Core Infrastructure Maps"

@@ -26,17 +26,10 @@
 #include "../common/rs_log.h"
 #endif
 #include <bpf/bpf.h>
+#include <rswitch_abi.h>
 
 #define PIN_PATH "/sys/fs/bpf"
 #define MAX_VLANS 4096
-
-enum rs_vlan_mode {
-    RS_VLAN_MODE_OFF = 0,
-    RS_VLAN_MODE_ACCESS = 1,
-    RS_VLAN_MODE_TRUNK = 2,
-    RS_VLAN_MODE_HYBRID = 3,
-    RS_VLAN_MODE_QINQ = 4
-};
 
 struct rs_port_config {
     __u32 ifindex;
@@ -64,13 +57,6 @@ struct rs_port_config {
     __u16 reserved;
 
     __u32 reserved2[4];
-};
-
-struct rs_qinq_config {
-    __u16 s_vlan;
-    __u16 c_vlan_start;
-    __u16 c_vlan_end;
-    __u16 pad;
 };
 
 struct rs_vlan_members {
@@ -112,12 +98,12 @@ static int open_port_config_map(void)
 static int open_qinq_map(void)
 {
     char path[256];
-    snprintf(path, sizeof(path), "%s/qinq_config_map", PIN_PATH);
+    snprintf(path, sizeof(path), "%s/rs_qinq_config_map", PIN_PATH);
 
     int fd = bpf_obj_get(path);
     if (fd < 0) {
         RS_LOG_ERROR("Failed to open %s: %s", path, strerror(errno));
-        RS_LOG_ERROR("Is rSwitch loader running?");
+        RS_LOG_ERROR("The map exists only while the 'qinq' ingress module is loaded.");
         return -1;
     }
     return fd;

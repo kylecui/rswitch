@@ -459,7 +459,10 @@ int bpf_map_delete_elem(int fd, const void *key);
 | Event bus | `/sys/fs/bpf/rs_event_bus` | RINGBUF |
 | MAC table | `/sys/fs/bpf/rs_mac_table` | HASH |
 | VLAN map | `/sys/fs/bpf/rs_vlan_map` | HASH |
+| QinQ config map (optional) | `/sys/fs/bpf/rs_qinq_config_map` | HASH |
 | Device map | `/sys/fs/bpf/rs_xdp_devmap` | DEVMAP_HASH |
+
+`rs_qinq_config_map` is module-owned and optional: the `qinq` ingress module defines it, the `egress_qinq` module binds to the same pinned map through the loader, and it exists only when the `qinq` module is loaded. See [QinQ Optional Modules](./QinQ_Module.md).
 
 ### Event Consumption
 

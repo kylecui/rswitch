@@ -120,9 +120,13 @@ port_defaults:
 
 | Key | Type | Description |
 |-----|------|-------------|
-| `vlan_mode` | string | Default VLAN mode for all ports (`off`, `access`, `trunk`, `hybrid`) |
+| `vlan_mode` | string | Default VLAN mode for all ports (`off`, `access`, `trunk`, `hybrid`, `qinq`) |
 | `allowed_vlans` | int[] | Default allowed VLAN list |
 | `native_vlan` | int | Default native VLAN for trunk mode |
+| `s_vlan` | int | Default service VLAN for QinQ ports (optional) |
+| `c_vlan_start` | int | Default low end of the QinQ C-VLAN range (optional) |
+| `c_vlan_end` | int | Default high end of the QinQ C-VLAN range (optional) |
+| `c_vlan_range` | string | Default QinQ C-VLAN range as `"A-B"` (optional alternative to start/end) |
 | `mac_learning` | bool | Default MAC learning toggle |
 | `default_priority` | int | Default QoS priority 0–7 |
 
@@ -155,10 +159,14 @@ ports:
 |-----|------|-------------|
 | `interface` | string | Interface name (e.g., `ens34`) |
 | `enabled` | bool | Whether this port is active |
-| `vlan_mode` | string | `off`, `access`, `trunk`, or `hybrid` |
+| `vlan_mode` | string | `off`, `access`, `trunk`, `hybrid`, or `qinq` |
 | `pvid` | int | Port VLAN ID (used in access mode) |
 | `native_vlan` | int | Native VLAN (used in trunk mode for untagged frames) |
 | `allowed_vlans` | int[] | List of allowed VLAN IDs (trunk/hybrid modes) |
+| `s_vlan` | int | Service VLAN ID expected/pushed on a QinQ port |
+| `c_vlan_start` | int | Low end of the accepted C-VLAN range on a QinQ port |
+| `c_vlan_end` | int | High end of the accepted C-VLAN range on a QinQ port |
+| `c_vlan_range` | string | `"A-B"` shorthand for `c_vlan_start`/`c_vlan_end` |
 | `mac_learning` | bool | Per-port override for MAC learning |
 | `default_priority` | int | Default QoS priority 0–7 (7 = highest) |
 
@@ -170,6 +178,24 @@ ports:
 | `access` | 1 | Untagged traffic only; assigned to `pvid` |
 | `trunk` | 2 | Tagged traffic; `native_vlan` for untagged frames |
 | `hybrid` | 3 | Mix of tagged and untagged VLANs |
+| `qinq` | 4 | 802.1ad double-tag handling; see [QinQ Optional Modules](../development/QinQ_Module.md) |
+
+### QinQ ports
+
+A `qinq` port engages the optional `qinq` ingress module (stage 21) and `egress_qinq` egress module (stage 185). Both modules must be listed in the profile `ingress:`/`egress:` sections for QinQ processing to run.
+
+```yaml
+ports:
+  - interface: "ens35"
+    vlan_mode: qinq
+    s_vlan: 200
+    c_vlan_start: 10
+    c_vlan_end: 199
+    # c_vlan_range: "10-199"   # alternative to c_vlan_start/c_vlan_end
+    mac_learning: true
+```
+
+> **Current behavior**: the ingress module validates frames that arrive already double-tagged (outer `0x88A8` plus inner `0x8100`). It does **not** push an S-tag onto single-tagged frames yet. On egress the modules pop existing tags and push a C-VLAN (`0x8100`) then an S-VLAN (`0x88A8`). Per-port outer TPID, S-VLAN/C-VLAN translation, and inner PCP/DEI preservation are not implemented. The QinQ map is `rs_qinq_config_map`, and it exists only when the `qinq` module is loaded.
 
 ## VLANs Section
 

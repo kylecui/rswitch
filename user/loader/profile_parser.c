@@ -734,6 +734,91 @@ static int parse_vlan_list(const char *value, uint16_t *vlans, int max_vlans)
     return count;
 }
 
+/* Strip one layer of matching surrounding quotes, in place */
+static void strip_quotes(char *val)
+{
+    size_t len = strlen(val);
+    if (len >= 2 && ((val[0] == '"' && val[len - 1] == '"') ||
+                     (val[0] == '\'' && val[len - 1] == '\''))) {
+        val[len - 1] = '\0';
+        memmove(val, val + 1, len - 1);
+    }
+}
+
+/* vlan_mode string -> enum rs_vlan_mode; -1 if unknown (field left unchanged) */
+static int parse_vlan_mode(const char *value)
+{
+    if (strcmp(value, "off") == 0) return 0;
+    if (strcmp(value, "access") == 0) return 1;
+    if (strcmp(value, "trunk") == 0) return 2;
+    if (strcmp(value, "hybrid") == 0) return 3;
+    if (strcmp(value, "qinq") == 0) return 4;
+    return -1;
+}
+
+/* Integer VLAN id in [0, 4094]; -1 if malformed or out of range */
+static int parse_vlan_id(const char *value)
+{
+    char *end = NULL;
+    long v;
+    
+    errno = 0;
+    v = strtol(value, &end, 10);
+    if (end == value || *end != '\0' || errno != 0 || v < 0 || v > 4094)
+        return -1;
+    return (int)v;
+}
+
+/* QinQ keys shared by ports: items and port_defaults. A bad value is reported
+ * here and stored as -1 so the loader's QinQ validation rejects the port.
+ * Returns 1 if the key was consumed. */
+static int parse_qinq_field(const char *key, char *value, struct rs_profile_port *port)
+{
+    if (strcmp(key, "c_vlan_range") == 0) {
+        char orig[256];
+        char *dash;
+        int start = -1, end = -1;
+        
+        strip_quotes(value);
+        snprintf(orig, sizeof(orig), "%s", value);
+        dash = strchr(value, '-');
+        if (dash) {
+            *dash = '\0';
+            start = parse_vlan_id(trim(value));
+            end = parse_vlan_id(trim(dash + 1));
+        }
+        
+        if (start < 1 || end < 1 || start > end) {
+            RS_LOG_ERROR("Invalid c_vlan_range '%s' (expected \"A-B\" with 1-4094, A <= B)", orig);
+            start = end = -1;
+        }
+        port->c_vlan_start = start;
+        port->c_vlan_end = end;
+        return 1;
+    }
+    
+    if (strcmp(key, "s_vlan") == 0 || strcmp(key, "c_vlan_start") == 0 ||
+        strcmp(key, "c_vlan_end") == 0) {
+        int v;
+        
+        strip_quotes(value);
+        v = parse_vlan_id(value);
+        if (v < 0) {
+            RS_LOG_ERROR("Invalid QinQ %s '%s' (expected integer 0-4094)", key, value);
+            v = -1;
+        }
+        if (key[0] == 's')
+            port->s_vlan = v;
+        else if (strcmp(key, "c_vlan_start") == 0)
+            port->c_vlan_start = v;
+        else
+            port->c_vlan_end = v;
+        return 1;
+    }
+    
+    return 0;
+}
+
 /* Parse a single port configuration */
 static int parse_port_item(FILE *fp, struct rs_profile_port *port)
 {
@@ -780,10 +865,12 @@ static int parse_port_item(FILE *fp, struct rs_profile_port *port)
                 if (strcmp(value, "managed") == 0) port->management = 1;
                 else if (strcmp(value, "unmanaged") == 0) port->management = 0;
             } else if (strcmp(key, "vlan_mode") == 0) {
-                if (strcmp(value, "off") == 0) port->vlan_mode = 0;
-                else if (strcmp(value, "access") == 0) port->vlan_mode = 1;
-                else if (strcmp(value, "trunk") == 0) port->vlan_mode = 2;
-                else if (strcmp(value, "hybrid") == 0) port->vlan_mode = 3;
+                int mode;
+                
+                strip_quotes(value);
+                mode = parse_vlan_mode(value);
+                if (mode >= 0)
+                    port->vlan_mode = mode;
             } else if (strcmp(key, "access_vlan") == 0) {
                 port->access_vlan = atoi(value);
             } else if (strcmp(key, "native_vlan") == 0) {
@@ -801,6 +888,8 @@ static int parse_port_item(FILE *fp, struct rs_profile_port *port)
                 port->mac_learning = parse_bool(value);
             } else if (strcmp(key, "default_priority") == 0) {
                 port->default_priority = atoi(value);
+            } else {
+                parse_qinq_field(key, value, port);
             }
         }
     }
@@ -843,10 +932,12 @@ static int parse_port_defaults(FILE *fp, struct rs_profile *profile)
                 if (strcmp(value, "managed") == 0) port_defaults.management = 1;
                 else if (strcmp(value, "unmanaged") == 0) port_defaults.management = 0;
             } else if (strcmp(key, "vlan_mode") == 0) {
-                if (strcmp(value, "off") == 0) port_defaults.vlan_mode = 0;
-                else if (strcmp(value, "access") == 0) port_defaults.vlan_mode = 1;
-                else if (strcmp(value, "trunk") == 0) port_defaults.vlan_mode = 2;
-                else if (strcmp(value, "hybrid") == 0) port_defaults.vlan_mode = 3;
+                int mode;
+                
+                strip_quotes(value);
+                mode = parse_vlan_mode(value);
+                if (mode >= 0)
+                    port_defaults.vlan_mode = mode;
             } else if (strcmp(key, "access_vlan") == 0) {
                 port_defaults.access_vlan = atoi(value);
             } else if (strcmp(key, "native_vlan") == 0) {
@@ -863,6 +954,8 @@ static int parse_port_defaults(FILE *fp, struct rs_profile *profile)
                 port_defaults.mac_learning = parse_bool(value);
             } else if (strcmp(key, "default_priority") == 0) {
                 port_defaults.default_priority = atoi(value);
+            } else {
+                parse_qinq_field(key, value, &port_defaults);
             }
         }
     }
@@ -1244,19 +1337,9 @@ static int parse_vlans(FILE *fp, struct rs_profile *profile)
     
     profile->vlans = vlans;
     profile->vlan_count = vlan_count;
-    return 0;
+     return 0;
 }
-
-static void strip_quotes(char *val)
-{
-    size_t len = strlen(val);
-    if (len >= 2 && ((val[0] == '"' && val[len - 1] == '"') ||
-                     (val[0] == '\'' && val[len - 1] == '\''))) {
-        val[len - 1] = '\0';
-        memmove(val, val + 1, len - 1);
-    }
-}
-
+ 
 static int apply_aux_hook_kv(struct rs_profile_aux_hook *hook, const char *key, const char *raw_value)
 {
     char val[256];
@@ -1486,6 +1569,20 @@ error:
     return ret;
 }
 
+static void print_port_summary(const struct rs_profile_port *p, const char *label)
+{
+    static const char *mode_str[] = {"off", "access", "trunk", "hybrid", "qinq"};
+    const char *mode = (p->vlan_mode >= 0 && p->vlan_mode <= 4) ? mode_str[p->vlan_mode] : "unknown";
+
+    printf("  %s: mode=%s", label, mode);
+    if (p->vlan_mode == 1) printf(", access_vlan=%d", p->access_vlan);
+    if (p->vlan_mode == 2) printf(", native=%d, allowed=%d VLANs",
+                                  p->native_vlan, p->allowed_vlan_count);
+    if (p->vlan_mode == 4) printf(", s_vlan=%d, c_vlan=%d-%d",
+                                  p->s_vlan, p->c_vlan_start, p->c_vlan_end);
+    printf("\n");
+}
+
 /* Print profile information */
 void profile_print(const struct rs_profile *profile)
 {
@@ -1544,16 +1641,13 @@ void profile_print(const struct rs_profile *profile)
     
     if (profile->port_count > 0) {
         printf("\nPort Configurations (%d ports):\n", profile->port_count);
-        for (int i = 0; i < profile->port_count; i++) {
-            struct rs_profile_port *p = &profile->ports[i];
-            const char *mode_str[] = {"off", "access", "trunk", "hybrid"};
-            printf("  %s: mode=%s", p->interface, 
-                   p->vlan_mode < 4 ? mode_str[p->vlan_mode] : "unknown");
-            if (p->vlan_mode == 1) printf(", access_vlan=%d", p->access_vlan);
-            if (p->vlan_mode == 2) printf(", native=%d, allowed=%d VLANs", 
-                                          p->native_vlan, p->allowed_vlan_count);
-            printf("\n");
-        }
+        for (int i = 0; i < profile->port_count; i++)
+            print_port_summary(&profile->ports[i], profile->ports[i].interface);
+    }
+
+    if (profile->has_port_defaults) {
+        printf("\nPort defaults:\n");
+        print_port_summary(&profile->port_defaults, "(all interfaces)");
     }
     
     if (profile->vlan_count > 0) {

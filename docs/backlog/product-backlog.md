@@ -12,24 +12,30 @@
 
 **Goal**: Support service-provider VLAN stacking (S-VLAN + C-VLAN) for multi-tenant and carrier Ethernet deployments.
 
-**Current State**: `vlan.bpf.c` handles single 802.1Q tags. `rs_layers` already tracks `vlan_ids[2]` and `vlan_depth`, but only index 0 is processed. The egress VLAN module only pushes/pops single tags.
+**Current State**: Implemented as two optional modules: `qinq` (ingress, stage 21) and `egress_qinq` (egress, stage 185). The core parser already understands double-tagged frames (outer `0x88A8` plus inner `0x8100`). The ingress module validates the S-VLAN, the C-VLAN range, and C-VLAN membership; the egress module pops existing tags and pushes a C-VLAN then S-VLAN stack. Ports are configured with `vlan_mode: qinq` plus `s_vlan` and a C-VLAN range (`c_vlan_start`/`c_vlan_end`, or `c_vlan_range: "A-B"`). Configuration lives in the module-owned map `rs_qinq_config_map`, managed at runtime via `rsvlanctl set-qinq` / `show-qinq` / `del-qinq`. See [QinQ Optional Modules](../development/QinQ_Module.md).
+
+**Remaining Gaps**:
+- Push an S-tag onto single-tagged frames on ingress (current ingress validates pre-tagged QinQ only)
+- Per-port outer TPID
+- S-VLAN to C-VLAN translation table (map-based)
+- Inner PCP/DEI preservation
 
 **Requirements**:
-- Parse double-tagged frames: outer S-VLAN (EtherType 0x88A8) + inner C-VLAN (0x8100)
-- New port mode: `qinq` — push S-VLAN on ingress, pop on egress
-- S-VLAN ↔ C-VLAN translation table (map-based)
+- Parse double-tagged frames: outer S-VLAN (EtherType 0x88A8) + inner C-VLAN (0x8100). **Implemented**
+- New port mode: `qinq` with ingress validation and egress double-tag push. **Implemented** (ingress S-tag push is Planned)
+- S-VLAN ↔ C-VLAN translation table (map-based). **Planned**
 - Profile configuration:
   ```yaml
   ports:
     - interface: "eth0"
       vlan_mode: qinq
       s_vlan: 1000       # Service VLAN
-      allowed_c_vlans: "100-200"  # Customer VLAN range
+      c_vlan_range: "100-200"  # Customer VLAN range
   ```
-- Egress VLAN module updates to handle double push/pop
-- `rsvlanctl` CLI extension for QinQ management
+- Egress VLAN module updates to handle double push/pop. **Implemented** (`egress_qinq`)
+- `rsvlanctl` CLI extension for QinQ management. **Implemented** (`set-qinq` / `show-qinq` / `del-qinq`)
 
-**Affected Modules**: `vlan.bpf.c`, `egress_vlan.bpf.c`, `user/tools/rsvlanctl.c`
+**Affected Modules**: `qinq.bpf.c`, `egress_qinq.bpf.c`, `vlan.bpf.c`, `egress_vlan.bpf.c`, `user/tools/rsvlanctl.c`
 
 ---
 

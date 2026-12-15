@@ -5,8 +5,8 @@
 # other auxiliary modules for comprehensive testing.
 #
 # Pipeline:
-#   Ingress: dispatcher → killswitch → vlan → dhcp_snoop → acl → mirror → route → l2learn → afxdp_redirect → lastcall
-#   Egress:  egress_qos → egress_vlan → egress_final
+#   Ingress: dispatcher → killswitch → vlan → qinq → dhcp_snoop → acl → mirror → route → l2learn → afxdp_redirect → lastcall
+#   Egress:  egress_qos → egress_vlan → egress_qinq → egress_final
 #
 # Use case: Dev/test environments, module integration testing, full feature validation
 

@@ -443,7 +443,7 @@ RS_EMIT_EVENT(&evt, sizeof(evt));
 ### 📘 Usage
 - **[Quick Start](docs/usage/Quick_Start.md)** — Build, run, and verify in 5 minutes
 - **[How To Use](docs/usage/How_To_Use.md)** — Practical usage examples and workflows
-- **[Scenario Profiles](docs/usage/Scenario_Profiles.md)** — All 5 YAML profiles explained
+- **[Scenario Profiles](docs/usage/Scenario_Profiles.md)** — All 6 YAML profiles explained
 - **[CLI Reference](docs/usage/CLI_Reference.md)** — Complete CLI tool reference
 - **[Troubleshooting](docs/usage/Troubleshooting.md)** — Diagnostics and common issues
 
@@ -490,7 +490,7 @@ The following features are documented or referenced but **not yet implemented** 
 |---------|--------|----------|
 | Stateful ACL with connection tracking | Planned | [Product Backlog 2.2](docs/backlog/product-backlog.md) |
 | Ingress QoS traffic classification module | Planned | [Product Backlog 3.1](docs/backlog/product-backlog.md) |
-| QinQ double VLAN tagging | Planned | [Product Backlog 1.1](docs/backlog/product-backlog.md) |
+| QinQ as optional modules (`qinq`/`egress_qinq`) | Implementation (partial) | Push-on-ingress/TPID/translation still planned. See [QinQ Module](docs/development/QinQ_Module.md) · [Product Backlog 1.1](docs/backlog/product-backlog.md) |
 | Per-module `config:` in YAML profiles | Planned | [Platform Backlog 1.3](docs/backlog/platform-backlog.md) |
 | Conditional `optional_modules:` loading | Planned | [Platform Backlog 1.2](docs/backlog/platform-backlog.md) |
 

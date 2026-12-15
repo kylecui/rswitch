@@ -90,6 +90,14 @@ struct test_pkt_vlan_ipv4_tcp {
     struct test_tcp_hdr tcp;
 } __attribute__((packed));
 
+struct test_pkt_qinq_ipv4_tcp {
+    struct test_eth_hdr eth;
+    struct test_vlan_hdr outer_vlan;
+    struct test_vlan_hdr inner_vlan;
+    struct test_ipv4_hdr ip;
+    struct test_tcp_hdr tcp;
+} __attribute__((packed));
+
 struct test_pkt_arp {
     struct test_eth_hdr eth;
     struct test_arp_hdr arp;
@@ -202,6 +210,47 @@ static inline void build_vlan_ipv4_tcp_pkt(struct test_pkt_vlan_ipv4_tcp *pkt,
     pkt->tcp.source = htons(sport);
     pkt->tcp.dest = htons(dport);
     pkt->tcp.seq = htonl(2);
+    pkt->tcp.ack_seq = 0;
+    pkt->tcp.doff_flags = htons((5U << 12) | 0x010);
+    pkt->tcp.window = htons(2048);
+    pkt->tcp.check = 0;
+    pkt->tcp.urg_ptr = 0;
+}
+
+static inline void build_qinq_ipv4_tcp_pkt(struct test_pkt_qinq_ipv4_tcp *pkt,
+                                           uint16_t s_vlan,
+                                           uint8_t s_prio,
+                                           uint16_t c_vlan,
+                                           uint8_t c_prio,
+                                           uint32_t sip,
+                                           uint32_t dip,
+                                           uint16_t sport,
+                                           uint16_t dport)
+{
+    memset(pkt, 0, sizeof(*pkt));
+    test_set_default_macs(&pkt->eth);
+    pkt->eth.proto = htons(0x88A8);
+
+    pkt->outer_vlan.tci = htons((((uint16_t)(s_prio & 0x07)) << 13) | (s_vlan & 0x0fff));
+    pkt->outer_vlan.encap_proto = htons(0x8100);
+
+    pkt->inner_vlan.tci = htons((((uint16_t)(c_prio & 0x07)) << 13) | (c_vlan & 0x0fff));
+    pkt->inner_vlan.encap_proto = htons(0x0800);
+
+    pkt->ip.version_ihl = 0x45;
+    pkt->ip.tos = 0;
+    pkt->ip.tot_len = htons(sizeof(struct test_ipv4_hdr) + sizeof(struct test_tcp_hdr));
+    pkt->ip.id = htons(4);
+    pkt->ip.frag_off = htons(0);
+    pkt->ip.ttl = 64;
+    pkt->ip.protocol = 6;
+    pkt->ip.check = 0;
+    pkt->ip.saddr = htonl(sip);
+    pkt->ip.daddr = htonl(dip);
+
+    pkt->tcp.source = htons(sport);
+    pkt->tcp.dest = htons(dport);
+    pkt->tcp.seq = htonl(3);
     pkt->tcp.ack_seq = 0;
     pkt->tcp.doff_flags = htons((5U << 12) | 0x010);
     pkt->tcp.window = htons(2048);

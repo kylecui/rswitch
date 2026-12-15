@@ -1,0 +1,72 @@
+# rSwitch Profile: L2 QinQ (802.1ad)
+#
+# Managed L2 switch with QinQ (Q-in-Q) double VLAN tagging:
+# - 802.1Q C-VLAN processing at ingress stage 20
+# - QinQ ingress validation at stage 21 (optional module)
+# - MAC address learning and forwarding
+# - QinQ egress double-tag push at stage 185 (optional module)
+#
+# Pipeline:
+#   Ingress: dispatcher -> vlan -> qinq -> acl -> l2learn -> lastcall
+#   Egress:  egress_vlan -> egress_qinq -> egress_final
+#
+# QinQ behavior in this tree:
+# - Ingress validates customer frames that arrive already double-tagged:
+#   outer TPID 0x88A8 (S-VLAN) plus inner TPID 0x8100 (C-VLAN). It does NOT
+#   push an S-tag onto single-tagged frames yet.
+# - Egress pops existing tags and pushes C-VLAN (0x8100) then S-VLAN (0x88A8).
+#
+# Use case: Service-provider / carrier Ethernet edge that receives pre-tagged
+# QinQ customer frames and re-emits them with the configured C+S stack.
+#
+# The qinq and egress_qinq modules pass non-QinQ ports through unchanged, so
+# this profile can also carry trunk/access ports. Here every port defaults to
+# QinQ to keep the example focused.
+
+name: l2-qinq
+description: "L2 managed switch with QinQ 802.1ad double-tag validation and egress push"
+version: "2.0"
+
+ingress:
+  - vlan
+  - qinq
+  - acl
+  - l2learn
+  - lastcall
+
+egress:
+  - egress_vlan
+  - egress_qinq
+  - egress_final
+
+settings:
+  mac_learning: true
+  mac_aging_time: 300
+  vlan_enforcement: true
+  default_vlan: 1
+  unknown_unicast_flood: true
+  broadcast_flood: true
+  multicast_flood: true
+  stats_enabled: true
+  ringbuf_enabled: true
+  notify_mac_learned: true
+  notify_mac_moved: true
+  debug: false
+
+port_defaults:
+  vlan_mode: qinq
+  s_vlan: 200
+  c_vlan_start: 10
+  c_vlan_end: 199
+  # c_vlan_range: "10-199"   # alternative to c_vlan_start/c_vlan_end
+  mac_learning: true
+  default_priority: 1
+
+# Per-port overrides (optional). Each QinQ port needs its own S-VLAN and
+# C-VLAN range; ports left out of this list inherit port_defaults above.
+# ports:
+#   - interface: ens34
+#     vlan_mode: qinq
+#     s_vlan: 300
+#     c_vlan_range: "10-99"
+#     mac_learning: true

@@ -251,7 +251,7 @@ if ((void *)(iph + 1) > data_end)
 | `rs_vlan_map` | `HASH` | VLAN membership bitmasks (4K VLANs) |
 | `rs_event_bus` | `RINGBUF` | Unified event channel to user-space (1MB) |
 | `rs_ifindex_to_port_map` | `HASH` | ifindex → 0-based port index mapping |
-| `qinq_config_map` | `HASH` | Q-in-Q (802.1ad) configuration |
+| `rs_qinq_config_map` | `HASH` | Q-in-Q (802.1ad) configuration (module-owned; optional, present only when `qinq` is loaded) |
 
 All maps are pinned under `/sys/fs/bpf/` and accessible from both BPF programs and user-space tools.
 

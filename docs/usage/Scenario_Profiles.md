@@ -55,6 +55,7 @@ voqd_config:
 | Module | Stage | Description |
 |--------|-------|-------------|
 | `vlan` | 20 | VLAN tag processing (access/trunk/hybrid) |
+| `qinq` | 21 | QinQ 802.1ad ingress validation (optional) |
 | `acl` | 30 | L3/L4 access control lists |
 | `route` | 50 | IPv4 LPM routing |
 | `mirror` | 70 | SPAN port mirroring |
@@ -68,19 +69,25 @@ voqd_config:
 |--------|-------|-------------|
 | `egress_qos` | 170 | QoS classification and marking |
 | `egress_vlan` | 180 | Egress VLAN tag insertion/removal |
+| `egress_qinq` | 185 | QinQ 802.1ad egress double-tag push (optional) |
 | `egress_final` | 190 | Final egress processing (always last) |
 
 ## Included Profiles
 
-rSwitch ships 5 curated profiles, organized from simplest to most complete. Legacy profiles are archived in `etc/profiles/archive/`.
+rSwitch ships 6 curated profiles, organized from simplest to most complete. Legacy profiles are archived in `etc/profiles/archive/`.
 
 | Profile | Ingress Modules | Egress Modules | Port Defaults | Management | Use Case |
 |---------|----------------|----------------|---------------|------------|----------|
 | `dumb.yaml` | lastcall | egress_final | — | No | Simple flooding switch, no learning |
 | `l2-unmanaged.yaml` | l2learn, lastcall | egress_final | mac_learning | No | Unmanaged L2 switch |
 | `l2-simple-managed.yaml` | vlan, dhcp_snoop, l2learn, lastcall | egress_vlan, egress_final | trunk, vlan[1] | Yes | Managed L2 switch with VLAN + DHCP snooping |
+| `l2-qinq.yaml` | vlan, qinq, acl, l2learn, lastcall | egress_vlan, egress_qinq, egress_final | qinq, s_vlan[200], c_vlan[10-199] | No | QinQ 802.1ad double-tag validation + egress push |
 | `l3-full.yaml` | vlan, acl, dhcp_snoop, route, l2learn, lastcall | egress_vlan, egress_final | trunk, vlan[1] | Yes | Full L3 routing with ACL |
-| `all.yaml` | vlan, acl, dhcp_snoop, route, mirror, l2learn, killswitch, arp_learn, afxdp_redirect, lastcall | egress_qos, egress_vlan, egress_final | trunk, vlan[1] | Yes | All modules — testing, QoS, full pipeline |
+| `all.yaml` | vlan, qinq, acl, dhcp_snoop, route, mirror, l2learn, killswitch, arp_learn, afxdp_redirect, lastcall | egress_qos, egress_vlan, egress_qinq, egress_final | trunk, vlan[1] | Yes | All modules — testing, QoS, full pipeline |
+
+### QinQ profile notes
+
+`l2-qinq.yaml` sets `vlan_mode: qinq` on every port with `s_vlan: 200` and a C-VLAN range of `10-199`. The optional `qinq` (stage 21) and `egress_qinq` (stage 185) modules pass non-QinQ ports through, so the profile can mix QinQ and ordinary ports by overriding `vlan_mode` per port. In this tree, ingress validates frames that arrive already double-tagged; it does not push an S-tag onto single-tagged frames. See [QinQ Optional Modules](../development/QinQ_Module.md) for the full behavior and known gaps.
 
 ### Port Defaults
 
@@ -137,6 +144,7 @@ ports:
 | `access` | Untagged traffic only, assigned to `pvid` |
 | `trunk` | Tagged traffic, `native_vlan` for untagged frames |
 | `hybrid` | Mix of tagged and untagged VLANs |
+| `qinq` | 802.1ad double-tag handling (requires optional `qinq`/`egress_qinq` modules); see [QinQ Optional Modules](../development/QinQ_Module.md) |
 
 ## Writing a Custom Profile
 

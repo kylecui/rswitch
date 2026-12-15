@@ -36,10 +36,15 @@ struct rs_profile_port {
     char interface[32];
     int enabled;
     int management;  // 0=unmanaged, 1=managed
-    int vlan_mode;   // 0=off, 1=access, 2=trunk, 3=hybrid
+    int vlan_mode;   /* enum rs_vlan_mode: 0=off, 1=access, 2=trunk, 3=hybrid, 4=qinq */
     int access_vlan;
     int native_vlan;
     int pvid;
+    /* QinQ (vlan_mode == 4): S-VLAN id and inclusive C-VLAN range. 0 = unset;
+     * the loader validates 1..4094 and start <= end before programming the map. */
+    int s_vlan;
+    int c_vlan_start;
+    int c_vlan_end;
     uint16_t allowed_vlans[128];
     int allowed_vlan_count;
     uint16_t tagged_vlans[64];

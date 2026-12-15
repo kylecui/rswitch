@@ -92,6 +92,14 @@ cleanup_bpf
 run_test "Mirror" $TEST_DIR/test_mirror $BPF_DIR/mirror.bpf.o
 cleanup_bpf
 
+run_test "QinQ" $TEST_DIR/test_qinq $BPF_DIR/qinq.bpf.o
+cleanup_bpf
+
+if [ -x "$TEST_DIR/test_egress_qinq" ]; then
+    run_test "egress_qinq" $TEST_DIR/test_egress_qinq $BPF_DIR/egress_qinq.bpf.o
+    cleanup_bpf
+fi
+
 if [ $FAIL -ne 0 ]; then
     echo ""
     echo "SOME TESTS FAILED"

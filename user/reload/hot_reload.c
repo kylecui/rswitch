@@ -569,7 +569,7 @@ static int apply_pin_namespace(struct bpf_object *obj, const char *mod_name,
             continue;
         if (!bpf_map__pin_path(map))
             continue;
-        if (strncmp(name, "rs_", 3) == 0 || strcmp(name, "qinq_config_map") == 0)
+        if (strncmp(name, "rs_", 3) == 0)
             continue;
 
         if (!ns_dir_ready) {
@@ -599,6 +599,39 @@ static int apply_pin_namespace(struct bpf_object *obj, const char *mod_name,
                          pin_path, name, strerror(-ret));
             return -1;
         }
+    }
+
+    return 0;
+}
+
+/* rs_qinq_config_map is owned and pinned by the ingress qinq module. An egress
+ * object opened with pin_root_path would otherwise create and pin its own
+ * copy whenever the owner is absent. */
+static int bind_egress_qinq_map(struct bpf_object *obj, const char *mod_name)
+{
+    struct bpf_map *map = bpf_object__find_map_by_name(obj, "rs_qinq_config_map");
+    char path[256];
+    int fd, ret;
+
+    if (!map)
+        return 0;
+
+    bpf_map__set_pin_path(map, NULL);
+
+    snprintf(path, sizeof(path), "%s/rs_qinq_config_map", BPF_PIN_PATH);
+    fd = bpf_obj_get(path);
+    if (fd < 0) {
+        RS_LOG_ERROR("[%s] egress_qinq requires the qinq ingress module "
+                     "(rs_qinq_config_map not pinned): %s", mod_name, strerror(errno));
+        return -1;
+    }
+
+    ret = bpf_map__reuse_fd(map, fd);
+    close(fd);
+    if (ret) {
+        RS_LOG_ERROR("[%s] failed to bind rs_qinq_config_map to pinned map: %s",
+                     mod_name, strerror(-ret));
+        return -1;
     }
 
     return 0;
@@ -642,6 +675,13 @@ static int verify_module_before_swap(struct reload_ctx *ctx, const char *module_
     }
 
     if (apply_pin_namespace(out->obj, expected_module_name, ctx->pin_namespace) < 0) {
+        bpf_object__close(out->obj);
+        out->obj = NULL;
+        return -1;
+    }
+
+    if (out->desc.hook == RS_HOOK_XDP_EGRESS &&
+        bind_egress_qinq_map(out->obj, expected_module_name) < 0) {
         bpf_object__close(out->obj);
         out->obj = NULL;
         return -1;
