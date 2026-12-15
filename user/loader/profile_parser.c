@@ -35,10 +35,13 @@
 #define MAX_INHERIT_DEPTH 3
 
 _Static_assert(RS_PROFILE_XLATE_INGRESS == RS_QINQ_XLATE_INGRESS &&
-               RS_PROFILE_XLATE_EGRESS == RS_QINQ_XLATE_EGRESS,
-               "profile xlate dir must match enum rs_qinq_xlate_dir");
+                RS_PROFILE_XLATE_EGRESS == RS_QINQ_XLATE_EGRESS,
+                "profile xlate dir must match enum rs_qinq_xlate_dir");
+_Static_assert(RS_PROFILE_XLATE_C == RS_QINQ_XLATE_C &&
+                RS_PROFILE_XLATE_S == RS_QINQ_XLATE_S,
+                "profile xlate kind must match enum rs_qinq_xlate_kind");
 _Static_assert(RS_MAX_PROFILE_XLATES <= RS_MAX_QINQ_XLATES,
-               "profile xlate cap must fit rs_qinq_xlate_map");
+                "profile xlate cap must fit rs_qinq_xlate_map");
 
 /* Trim whitespace from both ends of string */
 static char *trim(char *str)
@@ -388,7 +391,7 @@ static void profile_merge(struct rs_profile *child, const struct rs_profile *par
                        (size_t)parent->xlate_count * sizeof(struct rs_profile_xlate));
                 child->xlate_count = parent->xlate_count;
             } else {
-                RS_LOG_ERROR("Failed to allocate inherited C-VLAN translations");
+                RS_LOG_ERROR("Failed to allocate inherited VLAN translations");
             }
         }
     }
@@ -825,11 +828,13 @@ static const char *port_label(const struct rs_profile_port *port, char *buf, siz
     return buf;
 }
 
-/* QinQ keys shared by ports: items and port_defaults. A bad value is reported
- * here and stored as -1 so the loader's QinQ validation rejects the port.
- * Returns 1 if the key was consumed, 0 if not, -EINVAL for a bad outer_tpid. */
+/* QinQ keys shared by ports: items and port_defaults. A bad s_vlan /
+ * c_vlan_* value is reported here and stored as -1 so the loader's QinQ
+ * validation rejects the port; a bad outer_tpid or untagged_* value fails the
+ * parse. Returns 1 if the key was consumed, 0 if not, -EINVAL for a bad
+ * outer_tpid / untagged_* value. */
 static int parse_qinq_field(const char *key, char *value, struct rs_profile_port *port,
-                            const char *where)
+                             const char *where)
 {
     if (strcmp(key, "c_vlan_range") == 0) {
         char orig[256];
@@ -873,6 +878,31 @@ static int parse_qinq_field(const char *key, char *value, struct rs_profile_port
         return 1;
     }
 
+    if (strcmp(key, "untagged_c_vlan") == 0 || strcmp(key, "untagged_pcp") == 0 ||
+        strcmp(key, "untagged_dei") == 0) {
+        /* parse_vlan_id() is the strict "integer 0..4094" parser; the per-key
+         * upper bound is applied here. */
+        int is_c = strcmp(key, "untagged_c_vlan") == 0;
+        int is_pcp = strcmp(key, "untagged_pcp") == 0;
+        int v, max = is_c ? 4094 : is_pcp ? 7 : 1;
+        const char *expect = is_c ? "0 = disabled, or 1-4094" : is_pcp ? "0-7" : "0 or 1";
+
+        strip_quotes(value);
+        v = parse_vlan_id(value);
+        if (v < 0 || v > max) {
+            RS_LOG_ERROR("Invalid QinQ %s '%s' on %s (expected %s)", key, value, where, expect);
+            return -EINVAL;
+        }
+        if (is_c)
+            port->untagged_c_vlan = v;
+        else if (is_pcp)
+            port->untagged_pcp = v;
+        else
+            port->untagged_dei = v;
+        return 1;
+    }
+
+
     if (strcmp(key, "outer_tpid") == 0) {
         char orig[64];
         unsigned long raw;
@@ -903,19 +933,19 @@ static int parse_qinq_field(const char *key, char *value, struct rs_profile_port
 }
 
 static int profile_xlate_append(struct rs_profile *profile, int port_idx,
-                                uint16_t from, uint16_t to, uint8_t dir)
+                                 uint16_t from, uint16_t to, uint8_t dir, uint8_t kind)
 {
     struct rs_profile_xlate *x;
 
     if (!profile->xlates) {
         profile->xlates = calloc(RS_MAX_PROFILE_XLATES, sizeof(struct rs_profile_xlate));
         if (!profile->xlates) {
-            RS_LOG_ERROR("Out of memory for C-VLAN translations");
+            RS_LOG_ERROR("Out of memory for VLAN translations");
             return -ENOMEM;
         }
     }
     if (profile->xlate_count >= RS_MAX_PROFILE_XLATES) {
-        RS_LOG_ERROR("Too many C-VLAN translation entries (max %d per profile)",
+        RS_LOG_ERROR("Too many VLAN translation entries (max %d per profile)",
                      RS_MAX_PROFILE_XLATES);
         return -E2BIG;
     }
@@ -925,18 +955,24 @@ static int profile_xlate_append(struct rs_profile *profile, int port_idx,
     x->from = from;
     x->to = to;
     x->dir = dir;
+    x->kind = kind;
     return 0;
 }
 
-/* c_vlan_translate_in / c_vlan_translate_out: "from:to,from:to,..." with
- * decimal VIDs 1..4094, stored for ports[port_idx]. The value is taken from
- * the whole line: the generic 256-byte value buffer would silently cut long
- * lists. Returns 0 or a negative errno. */
+/* c_vlan_translate_in / c_vlan_translate_out / s_vlan_translate_in /
+ * s_vlan_translate_out: "from:to,from:to,..." with decimal VIDs 1..4094,
+ * stored for ports[port_idx] with the kind the key names (C for c_vlan_*,
+ * S for s_vlan_*). The value is taken from the whole line: the generic
+ * 256-byte value buffer would silently cut long lists. Returns 0 or a
+ * negative errno. */
 static int parse_xlate_list(const char *key, const char *line, int line_truncated,
                             const char *where, struct rs_profile *profile, int port_idx)
 {
-    uint8_t dir = (strcmp(key, "c_vlan_translate_out") == 0)
-                      ? RS_PROFILE_XLATE_EGRESS : RS_PROFILE_XLATE_INGRESS;
+    int is_out = (strcmp(key, "c_vlan_translate_out") == 0) ||
+                 (strcmp(key, "s_vlan_translate_out") == 0);
+    uint8_t dir = is_out ? RS_PROFILE_XLATE_EGRESS : RS_PROFILE_XLATE_INGRESS;
+    uint8_t kind = (strncmp(key, "s_vlan_translate_", 17) == 0) ? RS_PROFILE_XLATE_S
+                                                               : RS_PROFILE_XLATE_C;
     char buf[MAX_LINE_LEN];
     char *cur, *end;
 
@@ -999,14 +1035,15 @@ static int parse_xlate_list(const char *key, const char *line, int line_truncate
         for (i = 0; i < profile->xlate_count; i++) {
             const struct rs_profile_xlate *x = &profile->xlates[i];
 
-            if (x->port_idx == port_idx && x->dir == dir && x->from == from) {
+            if (x->port_idx == port_idx && x->dir == dir && x->kind == kind &&
+                x->from == from) {
                 RS_LOG_ERROR("%s: duplicate %s entry for VLAN %d (already %d->%d)",
                              where, key, from, from, x->to);
                 return -EINVAL;
             }
         }
 
-        ret = profile_xlate_append(profile, port_idx, (uint16_t)from, (uint16_t)to, dir);
+        ret = profile_xlate_append(profile, port_idx, (uint16_t)from, (uint16_t)to, dir, kind);
         if (ret < 0)
             return ret;
 
@@ -1097,7 +1134,9 @@ static int parse_port_item(FILE *fp, struct rs_profile_port *port,
             } else if (strcmp(key, "default_priority") == 0) {
                 port->default_priority = atoi(value);
             } else if (strcmp(key, "c_vlan_translate_in") == 0 ||
-                       strcmp(key, "c_vlan_translate_out") == 0) {
+                       strcmp(key, "c_vlan_translate_out") == 0 ||
+                       strcmp(key, "s_vlan_translate_in") == 0 ||
+                       strcmp(key, "s_vlan_translate_out") == 0) {
                 /* parse_key_value() cut the line at ':'; rebuild it unsplit. */
                 char raw[MAX_LINE_LEN];
                 char *raw_trimmed;
@@ -1106,7 +1145,7 @@ static int parse_port_item(FILE *fp, struct rs_profile_port *port,
                 remove_comment(raw);
                 raw_trimmed = trim(raw);
                 ret = parse_xlate_list(key, raw_trimmed, line_truncated,
-                                       port_label(port, where, sizeof(where)), profile, port_idx);
+                                        port_label(port, where, sizeof(where)), profile, port_idx);
                 if (ret < 0)
                     return ret;
             } else {
@@ -1180,7 +1219,9 @@ static int parse_port_defaults(FILE *fp, struct rs_profile *profile)
             } else if (strcmp(key, "default_priority") == 0) {
                 port_defaults.default_priority = atoi(value);
             } else if (strcmp(key, "c_vlan_translate_in") == 0 ||
-                       strcmp(key, "c_vlan_translate_out") == 0) {
+                       strcmp(key, "c_vlan_translate_out") == 0 ||
+                       strcmp(key, "s_vlan_translate_in") == 0 ||
+                       strcmp(key, "s_vlan_translate_out") == 0) {
                 RS_LOG_ERROR("port_defaults: %s is a per-port setting, "
                              "put it on a ports: item instead", key);
                 return -EINVAL;
@@ -1811,45 +1852,55 @@ error:
     return ret;
 }
 
-/* One line for the C-VLAN translation entries of ports[port_idx], e.g.
- * ", xlate in=2 out=1 [in 10->100, 11->101; out 100->10]"; nothing when empty. */
+/* One line for the VLAN translation entries of ports[port_idx], e.g.
+ * ", xlate in=2 out=2 (C=3 S=1) [in 10->100, 11->101; out 100->10, S 200->210]":
+ * in/out count both kinds, C/S count both directions, and S entries carry an
+ * "S " prefix inside their direction; nothing when empty. */
 #define RS_PRINT_MAX_XLATES 8
 
 static void print_port_xlates(const struct rs_profile *profile, int port_idx)
 {
-    int total[2] = { 0, 0 };
-    int d, i, n;
+    int total[2][2] = { { 0, 0 }, { 0, 0 } };   /* [dir][kind] */
+    int d, k, i, n;
 
     if (!profile || port_idx < 0 || !profile->xlates)
         return;
 
     for (i = 0; i < profile->xlate_count; i++) {
-        int dir = profile->xlates[i].dir;
+        const struct rs_profile_xlate *x = &profile->xlates[i];
 
-        if (profile->xlates[i].port_idx == port_idx && dir >= 0 && dir <= 1)
-            total[dir]++;
+        if (x->port_idx == port_idx && x->dir <= 1 && x->kind <= 1)
+            total[x->dir][x->kind]++;
     }
-    if (total[0] == 0 && total[1] == 0)
+    if (total[0][0] + total[0][1] + total[1][0] + total[1][1] == 0)
         return;
 
-    printf(", xlate in=%d out=%d [", total[0], total[1]);
+    printf(", xlate in=%d out=%d (C=%d S=%d) [",
+           total[0][0] + total[0][1], total[1][0] + total[1][1],
+           total[0][0] + total[1][0], total[0][1] + total[1][1]);
     for (d = 0; d < 2; d++) {
         printf("%s%s", d ? "; " : "", d ? "out " : "in ");
-        if (total[d] == 0) {
+        if (total[d][0] + total[d][1] == 0) {
             printf("-");
             continue;
         }
-        for (i = 0, n = 0; i < profile->xlate_count; i++) {
-            const struct rs_profile_xlate *x = &profile->xlates[i];
+        n = 0;
+        for (k = 0; k < 2; k++) {
+            int g = 0;
 
-            if (x->port_idx != port_idx || x->dir != d)
-                continue;
-            if (n == RS_PRINT_MAX_XLATES) {
-                printf(", ...");
-                break;
+            for (i = 0; i < profile->xlate_count; i++) {
+                const struct rs_profile_xlate *x = &profile->xlates[i];
+
+                if (x->port_idx != port_idx || x->dir != d || x->kind != k)
+                    continue;
+                if (g == RS_PRINT_MAX_XLATES) {
+                    printf(", ...");
+                    break;
+                }
+                printf("%s%s%u->%u", n ? ", " : "", k ? "S " : "", x->from, x->to);
+                n++;
+                g++;
             }
-            printf("%s%u->%u", n ? ", " : "", x->from, x->to);
-            n++;
         }
     }
     printf("]");
@@ -1860,16 +1911,19 @@ static void print_port_summary(const struct rs_profile *profile, int port_idx, c
 {
     static const char *mode_str[] = {"off", "access", "trunk", "hybrid", "qinq"};
     const struct rs_profile_port *p = (port_idx >= 0) ? &profile->ports[port_idx]
-                                                      : &profile->port_defaults;
+                                                       : &profile->port_defaults;
     const char *mode = (p->vlan_mode >= 0 && p->vlan_mode <= 4) ? mode_str[p->vlan_mode] : "unknown";
 
     printf("  %s: mode=%s", label, mode);
     if (p->vlan_mode == 1) printf(", access_vlan=%d", p->access_vlan);
     if (p->vlan_mode == 2) printf(", native=%d, allowed=%d VLANs",
-                                  p->native_vlan, p->allowed_vlan_count);
+                                   p->native_vlan, p->allowed_vlan_count);
     if (p->vlan_mode == 4) printf(", s_vlan=%d, c_vlan=%d-%d",
-                                  p->s_vlan, p->c_vlan_start, p->c_vlan_end);
+                                   p->s_vlan, p->c_vlan_start, p->c_vlan_end);
     if (p->outer_tpid) printf(", outer_tpid=0x%04X", p->outer_tpid);
+    if (p->untagged_c_vlan)
+        printf(", untagged c_vlan=%d pcp=%d dei=%d",
+               p->untagged_c_vlan, p->untagged_pcp, p->untagged_dei);
     print_port_xlates(profile, port_idx);
     printf("\n");
 }

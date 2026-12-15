@@ -50,7 +50,7 @@
 
 /* From rswitch_loader.c */
 #define RS_ABI_VERSION_MAJOR 2
-#define RS_ABI_VERSION_MINOR 2
+#define RS_ABI_VERSION_MINOR 3
 #define RS_ABI_VERSION ((RS_ABI_VERSION_MAJOR << 16) | RS_ABI_VERSION_MINOR)
 #define RS_ABI_MAJOR(v) ((v) >> 16)
 #define RS_ABI_MINOR(v) ((v) & 0xFFFF)

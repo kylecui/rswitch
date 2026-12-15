@@ -37,4 +37,20 @@ struct {
     __uint(pinning, LIBBPF_PIN_BY_NAME);
 } rs_qinq_xlate_map SEC(".maps");
 
+/* Untagged / VID-0 priority-tag auto-provisioning, keyed by ifindex: the
+ * C-VLAN (plus PCP/DEI for untagged frames) such a frame is admitted as on
+ * the ingress side. No entry or c_vlan == 0 keeps the default drop.
+ *
+ * Read by the ingress module only, so it is defined here only for the owner
+ * (qinq.bpf.c defines RS_QINQ_UNTAG_MAP_OWNER); egress_qinq never binds it. */
+#ifdef RS_QINQ_UNTAG_MAP_OWNER
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, RS_MAX_INTERFACES);
+    __type(key, __u32);
+    __type(value, struct rs_qinq_untag_cfg);
+    __uint(pinning, LIBBPF_PIN_BY_NAME);
+} rs_qinq_untag_map SEC(".maps");
+#endif
+
 #endif /* __RSWITCH_QINQ_MAP_H */

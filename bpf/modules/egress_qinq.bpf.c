@@ -35,19 +35,20 @@ static __always_inline __u16 egress_qinq_tpid(__u32 egress_ifindex)
     return cfg->outer_tpid;
 }
 
-/* Egress C-VLAN translation, internal -> wire. No entry means identity. */
-static __always_inline __u16 egress_qinq_xlate_c(__u32 egress_ifindex, __u16 canonical_c)
+/* Egress VLAN translation, internal -> wire, for one tag kind
+ * (RS_QINQ_XLATE_C or RS_QINQ_XLATE_S). No entry means identity. */
+static __always_inline __u16 egress_qinq_xlate(__u8 kind, __u32 egress_ifindex, __u16 internal_vid)
 {
     struct rs_qinq_xlate_key key = {
         .ifindex = egress_ifindex,
-        .vid     = canonical_c,
+        .vid     = internal_vid,
         .dir     = RS_QINQ_XLATE_EGRESS,
-        .kind    = RS_QINQ_XLATE_C,
+        .kind    = kind,
     };
     struct rs_qinq_xlate_val *val = bpf_map_lookup_elem(&rs_qinq_xlate_map, &key);
 
     if (!val)
-        return canonical_c;
+        return internal_vid;
     return val->new_vid;
 }
 
@@ -181,16 +182,30 @@ static __always_inline int egress_add_vlan_tag_with_tpid(struct xdp_md *ctx,
     return 0;
 }
 
+/*
+ * Rebuild the frame as S+C. *popped receives the number of tags that were
+ * really on the wire (0, 1 or 2) so the caller derives the header growth from
+ * it rather than from rs_ctx->layers.vlan_depth, which a routed frame (tags
+ * stripped by another module) leaves stale.
+ *
+ * With no tag on the wire both tags are rebuilt from rs_ctx: C-VLAN from
+ * egress_vlan/ingress_vlan, PCP = prio, DEI = 0. The inner PCP/DEI of the
+ * stripped tags are lost; rs_ctx has no field for them and none is repurposed.
+ */
 static __always_inline int egress_process_qinq(struct xdp_md *ctx,
                                                 struct rs_ctx *rs_ctx,
                                                 __u32 egress_ifindex,
-                                                __u16 c_vlan)
+                                                __u16 c_vlan,
+                                                int *popped)
 {
     struct rs_qinq_config *qcfg = bpf_map_lookup_elem(&rs_qinq_config_map, &egress_ifindex);
     struct rs_qinq_wire_tags tags;
-    __u8 pcp = rs_ctx->prio;
+    __u8 pcp = rs_ctx->prio & 0x07;
     __u8 inner_pcp, inner_dei;
-    __u16 tpid, wire_c;
+    __u16 tpid, wire_c, wire_s;
+    int npopped = 0;
+
+    *popped = 0;
 
     if (!qcfg)
         return -1;
@@ -201,18 +216,26 @@ static __always_inline int egress_process_qinq(struct xdp_md *ctx,
     tpid = egress_qinq_tpid(egress_ifindex);
 
     /* The C-VLAN range applies to the wire VID, i.e. after translation. */
-    wire_c = egress_qinq_xlate_c(egress_ifindex, c_vlan);
+    wire_c = egress_qinq_xlate(RS_QINQ_XLATE_C, egress_ifindex, c_vlan);
     if (wire_c < qcfg->c_vlan_start || wire_c > qcfg->c_vlan_end)
+        return -1;
+
+    /* S-VLAN translation, internal (s_vlan) -> wire. */
+    wire_s = egress_qinq_xlate(RS_QINQ_XLATE_S, egress_ifindex, qcfg->s_vlan);
+    if (wire_s == 0 || wire_s > 4094)
         return -1;
 
     if (egress_packet_is_vlan_tagged(ctx)) {
         if (egress_remove_vlan_tag(ctx) < 0)
             return -1;
+        npopped = 1;
         if (egress_packet_is_vlan_tagged(ctx)) {
             if (egress_remove_vlan_tag(ctx) < 0)
                 return -1;
+            npopped = 2;
         }
     }
+    *popped = npopped;
 
     /* The inner C-tag carries the customer PCP/DEI when the frame had an
      * inner tag; otherwise its PCP follows the packet priority, DEI = 0. */
@@ -221,11 +244,11 @@ static __always_inline int egress_process_qinq(struct xdp_md *ctx,
 
     if (egress_add_vlan_tag_with_tpid(ctx, wire_c, inner_pcp, inner_dei, ETH_P_8021Q) < 0)
         return -1;
-    if (egress_add_vlan_tag_with_tpid(ctx, qcfg->s_vlan, pcp, tags.outer_dei, tpid) < 0)
+    if (egress_add_vlan_tag_with_tpid(ctx, wire_s, pcp, tags.outer_dei, tpid) < 0)
         return -1;
 
     rs_ctx->layers.vlan_depth = 2;
-    rs_ctx->layers.vlan_ids[0] = qcfg->s_vlan;
+    rs_ctx->layers.vlan_ids[0] = wire_s;
     rs_ctx->layers.vlan_ids[1] = wire_c;
 
     return 0;
@@ -269,21 +292,23 @@ int egress_qinq_xdp(struct xdp_md *ctx)
         return XDP_PASS;
     }
 
-    __u8 old_depth = rs_ctx->layers.vlan_depth;
-    if (old_depth > 2)
-        old_depth = 2;
+    int popped = 0;
 
-    if (egress_process_qinq(ctx, rs_ctx, egress_ifindex, egress_vlan) < 0) {
+    if (egress_process_qinq(ctx, rs_ctx, egress_ifindex, egress_vlan, &popped) < 0) {
         rs_debug("egress_qinq: QinQ tag processing failed on port %u", egress_ifindex);
         return XDP_DROP;
     }
 
-    int delta = (2 - old_depth) * 4;
+    /* Two tags pushed, `popped` removed: the frame's real growth (see
+     * egress_process_qinq for why this is not layers.vlan_depth). */
+    int delta = (2 - popped) * 4;
     if (delta != 0) {
         if (rs_ctx->layers.l3_offset != 0)
             rs_ctx->layers.l3_offset += delta;
         if (rs_ctx->layers.l4_offset != 0)
             rs_ctx->layers.l4_offset += delta;
+        if (rs_ctx->layers.payload_offset != 0)
+            rs_ctx->layers.payload_offset += delta;
     }
 
     RS_TAIL_CALL_EGRESS(ctx, rs_ctx);

@@ -49,6 +49,15 @@ struct rs_profile_port {
      * 0x9100, 0x9200 (0x8100 and anything else is rejected at parse time).
      * Accepted under ports: and port_defaults:. */
     int outer_tpid;
+    /* QinQ untagged / VID-0 priority-tag auto-provisioning (ABI 2.3): the
+     * C-VLAN such a frame is admitted as on ingress, plus the PCP/DEI written
+     * into the C-tag of an untagged frame. untagged_c_vlan 0 = disabled
+     * (default); otherwise 1..4094 and, validated by the loader, inside
+     * c_vlan_start..c_vlan_end. untagged_pcp 0..7, untagged_dei 0/1.
+     * Accepted under ports: and port_defaults:. */
+    int untagged_c_vlan;
+    int untagged_pcp;
+    int untagged_dei;
     uint16_t allowed_vlans[128];
     int allowed_vlan_count;
     uint16_t tagged_vlans[64];
@@ -154,7 +163,8 @@ struct rs_profile_dhcp_snooping {
     int trusted_port_count;
 };
 
-/* Translation entries read from ports: items (c_vlan_translate_in/out). */
+/* VLAN translation entries read from ports: items (c_vlan_translate_in/out,
+ * s_vlan_translate_in/out). */
 #define RS_MAX_PROFILE_XLATES 2048
 
 /* Same numeric values as enum rs_qinq_xlate_dir (rswitch_qinq_uapi.h). */
@@ -163,11 +173,18 @@ enum rs_profile_xlate_dir {
     RS_PROFILE_XLATE_EGRESS  = 1,   /* internal VID becomes wire VID (egress_qinq) */
 };
 
+/* Same numeric values as enum rs_qinq_xlate_kind (rswitch_qinq_uapi.h). */
+enum rs_profile_xlate_kind {
+    RS_PROFILE_XLATE_C = 0,   /* customer C-VLAN (c_vlan_translate_in/out) */
+    RS_PROFILE_XLATE_S = 1,   /* service S-VLAN (s_vlan_translate_in/out) */
+};
+
 struct rs_profile_xlate {
     int port_idx;       /* index into struct rs_profile.ports[] */
     uint16_t from;      /* VID before translation, 1..4094 */
     uint16_t to;        /* VID after translation, 1..4094, != from */
     uint8_t dir;        /* enum rs_profile_xlate_dir */
+    uint8_t kind;       /* enum rs_profile_xlate_kind */
 };
 
 /* Profile structure */

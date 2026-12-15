@@ -36,6 +36,7 @@
 #define RS_QINQ_CONFIG_MAP "rs_qinq_config_map"
 #define RS_QINQ_TPID_MAP   "rs_qinq_tpid_map"
 #define RS_QINQ_XLATE_MAP  "rs_qinq_xlate_map"
+#define RS_QINQ_UNTAG_MAP  "rs_qinq_untag_map"
 
 struct rs_port_config {
     __u32 ifindex;
@@ -101,15 +102,27 @@ static int open_port_config_map(void)
     return fd;
 }
 
-static int open_qinq_map(const char *map_name)
+static int open_map_quiet(const char *map_name)
 {
     char path[256];
     snprintf(path, sizeof(path), "%s/%s", PIN_PATH, map_name);
+    return bpf_obj_get(path);
+}
 
-    int fd = bpf_obj_get(path);
+static int open_qinq_map(const char *map_name)
+{
+    char path[256];
+    int fd;
+
+    snprintf(path, sizeof(path), "%s/%s", PIN_PATH, map_name);
+    fd = bpf_obj_get(path);
     if (fd < 0) {
         RS_LOG_ERROR("Failed to open %s: %s", path, strerror(errno));
-        RS_LOG_ERROR("The map exists only while the 'qinq' ingress module is loaded.");
+        if (strcmp(map_name, RS_QINQ_UNTAG_MAP) == 0)
+            RS_LOG_ERROR("The map exists only while the 'qinq' ingress module is loaded and "
+                         "was added in ABI 2.3: a qinq.bpf.o built before 2.3 does not pin it.");
+        else
+            RS_LOG_ERROR("The map exists only while the 'qinq' ingress module is loaded.");
         return -1;
     }
     return fd;
@@ -428,14 +441,66 @@ static const char *xlate_dir_str(__u8 dir)
     return dir == RS_QINQ_XLATE_EGRESS ? "egress" : "ingress";
 }
 
+/* Decimal integer in [0, max]; -1 if malformed or out of range. */
+static int parse_uint_range(const char *str, long max)
+{
+    char *end = NULL;
+    long v;
+
+    errno = 0;
+    v = strtol(str, &end, 10);
+    if (errno != 0 || end == str || *end != '\0' || v < 0 || v > max)
+        return -1;
+    return (int)v;
+}
+
+/* "c" | "s" -> RS_QINQ_XLATE_C | RS_QINQ_XLATE_S */
+static int parse_xlate_kind(const char *str, __u8 *kind)
+{
+    if (strcmp(str, "c") == 0) {
+        *kind = RS_QINQ_XLATE_C;
+        return 0;
+    }
+    if (strcmp(str, "s") == 0) {
+        *kind = RS_QINQ_XLATE_S;
+        return 0;
+    }
+    return -1;
+}
+
+/* Short (table column) and long (messages) names of a translation kind. */
+static const char *xlate_kind_str(__u8 kind)
+{
+    if (kind == RS_QINQ_XLATE_C) return "c";
+    if (kind == RS_QINQ_XLATE_S) return "s";
+    return "?";
+}
+
+static const char *xlate_kind_long_str(__u8 kind)
+{
+    if (kind == RS_QINQ_XLATE_C) return "C-VLAN";
+    if (kind == RS_QINQ_XLATE_S) return "S-VLAN";
+    return "unknown-kind";
+}
+
+/* --untagged-c-vlan / --untagged-pcp / --untagged-dei of set-qinq (NULL:
+ * none given, the rs_qinq_untag_map entry of the port is left untouched). */
+struct untag_opts {
+    __u16 c_vlan;   /* 0 = disable provisioning on the port */
+    __u8 pcp;
+    __u8 dei;
+};
+
 /* outer_tpid: NULL keeps an existing rs_qinq_tpid_map entry, or materialises
- * the 0x88A8 default when the port has none. */
+ * the 0x88A8 default when the port has none. untag: see struct untag_opts. */
 static int cmd_set_qinq(const char *ifname, __u16 s_vlan, __u16 c_start, __u16 c_end,
-                        const __u16 *outer_tpid)
+                        const __u16 *outer_tpid, const struct untag_opts *untag)
 {
     int qinq_fd = -1;
     int tpid_fd = -1;
+    int untag_fd = -1;
     int port_fd = -1;
+    int ret = 1;
     __u32 ifindex;
     struct rs_qinq_config qcfg = {0};
     struct rs_qinq_tpid_cfg tcfg = {0};
@@ -447,29 +512,38 @@ static int cmd_set_qinq(const char *ifname, __u16 s_vlan, __u16 c_start, __u16 c
         return 1;
     }
 
+    /* The ingress module runs the C-VLAN range check on the provisioned VID:
+     * outside the range no untagged frame could ever be admitted. */
+    if (untag && untag->c_vlan != 0 &&
+        (untag->c_vlan < c_start || untag->c_vlan > c_end)) {
+        RS_LOG_ERROR("Untagged C-VLAN %u is outside the C-VLAN range %u-%u; "
+                     "every provisioned frame would be dropped",
+                     untag->c_vlan, c_start, c_end);
+        return 1;
+    }
+
+    /* Open everything first so a missing map leaves the port untouched. */
     qinq_fd = open_qinq_map(RS_QINQ_CONFIG_MAP);
     if (qinq_fd < 0)
         return 1;
 
     tpid_fd = open_qinq_map(RS_QINQ_TPID_MAP);
-    if (tpid_fd < 0) {
-        close(qinq_fd);
-        return 1;
+    if (tpid_fd < 0)
+        goto out;
+
+    if (untag) {
+        untag_fd = open_qinq_map(RS_QINQ_UNTAG_MAP);
+        if (untag_fd < 0)
+            goto out;
     }
 
     port_fd = open_port_config_map();
-    if (port_fd < 0) {
-        close(tpid_fd);
-        close(qinq_fd);
-        return 1;
-    }
+    if (port_fd < 0)
+        goto out;
 
     if (bpf_map_lookup_elem(port_fd, &ifindex, &pcfg) < 0) {
         RS_LOG_ERROR("Port %s not configured in rSwitch", ifname);
-        close(port_fd);
-        close(tpid_fd);
-        close(qinq_fd);
-        return 1;
+        goto out;
     }
 
     qcfg.s_vlan = s_vlan;
@@ -478,10 +552,7 @@ static int cmd_set_qinq(const char *ifname, __u16 s_vlan, __u16 c_start, __u16 c
 
     if (bpf_map_update_elem(qinq_fd, &ifindex, &qcfg, BPF_ANY) < 0) {
         RS_LOG_ERROR("Failed to update QinQ config for %s: %s", ifname, strerror(errno));
-        close(port_fd);
-        close(tpid_fd);
-        close(qinq_fd);
-        return 1;
+        goto out;
     }
 
     if (outer_tpid) {
@@ -491,34 +562,66 @@ static int cmd_set_qinq(const char *ifname, __u16 s_vlan, __u16 c_start, __u16 c
     }
     if (bpf_map_update_elem(tpid_fd, &ifindex, &tcfg, BPF_ANY) < 0) {
         RS_LOG_ERROR("Failed to update QinQ outer TPID for %s: %s", ifname, strerror(errno));
-        close(port_fd);
-        close(tpid_fd);
-        close(qinq_fd);
-        return 1;
+        goto out;
+    }
+
+    if (untag) {
+        if (untag->c_vlan == 0) {
+            /* No entry and c_vlan == 0 mean the same to the data path. */
+            if (bpf_map_delete_elem(untag_fd, &ifindex) < 0 && errno != ENOENT) {
+                RS_LOG_ERROR("Failed to disable QinQ untagged provisioning for %s: %s",
+                             ifname, strerror(errno));
+                goto out;
+            }
+        } else {
+            struct rs_qinq_untag_cfg ucfg = {
+                .c_vlan = untag->c_vlan,
+                .pcp = untag->pcp,
+                .dei = untag->dei,
+            };
+
+            if (bpf_map_update_elem(untag_fd, &ifindex, &ucfg, BPF_ANY) < 0) {
+                RS_LOG_ERROR("Failed to update QinQ untagged provisioning for %s: %s",
+                             ifname, strerror(errno));
+                goto out;
+            }
+        }
     }
 
     pcfg.vlan_mode = RS_VLAN_MODE_QINQ;
     if (bpf_map_update_elem(port_fd, &ifindex, &pcfg, BPF_EXIST) < 0) {
         RS_LOG_ERROR("Failed to set QinQ VLAN mode for %s: %s", ifname, strerror(errno));
-        close(port_fd);
-        close(tpid_fd);
-        close(qinq_fd);
-        return 1;
+        goto out;
     }
 
-    printf("Configured QinQ on %s (ifindex=%u): S-VLAN=%u, C-VLAN range=%u-%u, outer TPID=0x%04X\n",
+    printf("Configured QinQ on %s (ifindex=%u): S-VLAN=%u, C-VLAN range=%u-%u, outer TPID=0x%04X",
            ifname, ifindex, s_vlan, c_start, c_end, tcfg.outer_tpid);
+    if (untag) {
+        if (untag->c_vlan)
+            printf(", untagged C-VLAN=%u (pcp=%u dei=%u)",
+                   untag->c_vlan, untag->pcp, untag->dei);
+        else
+            printf(", untagged provisioning disabled");
+    }
+    printf("\n");
+    ret = 0;
 
-    close(port_fd);
-    close(tpid_fd);
+out:
+    if (port_fd >= 0)
+        close(port_fd);
+    if (untag_fd >= 0)
+        close(untag_fd);
+    if (tpid_fd >= 0)
+        close(tpid_fd);
     close(qinq_fd);
-    return 0;
+    return ret;
 }
 
 static int cmd_show_qinq(void)
 {
     int qinq_fd;
     int tpid_fd;
+    int untag_fd;
     __u32 key;
     __u32 next_key;
     int found = 0;
@@ -533,9 +636,15 @@ static int cmd_show_qinq(void)
         return 1;
     }
 
+    /* Optional: a qinq module built before ABI 2.3 does not pin it, and then
+     * provisioning is unavailable on every port. */
+    untag_fd = open_map_quiet(RS_QINQ_UNTAG_MAP);
+
     printf("QinQ Configuration:\n");
-    printf("%-16s %-8s %-8s %-13s %s\n", "Interface", "Ifindex", "S-VLAN", "C-VLAN Range", "Outer TPID");
-    printf("------------------------------------------------------------------------\n");
+    printf("%-16s %-8s %-8s %-13s %-18s %-14s %-4s %-4s\n",
+           "Interface", "Ifindex", "S-VLAN", "C-VLAN Range", "Outer TPID",
+           "Untag C-VLAN", "PCP", "DEI");
+    printf("--------------------------------------------------------------------------------------------------------\n");
 
     if (bpf_map_get_next_key(qinq_fd, NULL, &next_key) == 0) {
         while (1) {
@@ -544,8 +653,11 @@ static int cmd_show_qinq(void)
             char ifname[IF_NAMESIZE] = {0};
             char tpid_str[24];
             char range_str[16];
+            char untag_str[16] = "disabled", pcp_str[4] = "-", dei_str[4] = "-";
 
             if (bpf_map_lookup_elem(qinq_fd, &next_key, &qcfg) == 0) {
+                struct rs_qinq_untag_cfg ucfg;
+
                 if (!if_indextoname(next_key, ifname))
                     snprintf(ifname, sizeof(ifname), "ifindex-%u", next_key);
                 snprintf(range_str, sizeof(range_str), "%u-%u",
@@ -554,8 +666,15 @@ static int cmd_show_qinq(void)
                     snprintf(tpid_str, sizeof(tpid_str), "0x%04X", tcfg.outer_tpid);
                 else
                     snprintf(tpid_str, sizeof(tpid_str), "0x%04X (default)", RS_QINQ_TPID_DEFAULT);
-                printf("%-16s %-8u %-8u %-13s %s\n",
-                       ifname, next_key, qcfg.s_vlan, range_str, tpid_str);
+                if (untag_fd >= 0 && bpf_map_lookup_elem(untag_fd, &next_key, &ucfg) == 0 &&
+                    ucfg.c_vlan) {
+                    snprintf(untag_str, sizeof(untag_str), "%u", ucfg.c_vlan);
+                    snprintf(pcp_str, sizeof(pcp_str), "%u", ucfg.pcp);
+                    snprintf(dei_str, sizeof(dei_str), "%u", ucfg.dei);
+                }
+                printf("%-16s %-8u %-8u %-13s %-18s %-14s %-4s %-4s\n",
+                       ifname, next_key, qcfg.s_vlan, range_str, tpid_str,
+                       untag_str, pcp_str, dei_str);
                 found++;
             }
 
@@ -570,12 +689,52 @@ static int cmd_show_qinq(void)
     else
         printf("\nTotal QinQ ports: %d\n", found);
 
+    if (untag_fd < 0)
+        printf("Note: " RS_QINQ_UNTAG_MAP " is not pinned (qinq module built before ABI 2.3): "
+               "untagged provisioning is unavailable\n");
+    else
+        close(untag_fd);
+
     close(tpid_fd);
     close(qinq_fd);
     return 0;
 }
 
-static int cmd_set_qinq_map(const char *ifname, __u8 dir, __u16 from, __u16 to)
+/* An S-VLAN entry is keyed on the port's S-VLAN by the data path: qinq
+ * requires the translated wire S-VLAN to be the port's s_vlan (ingress:
+ * wire -> s_vlan) and egress_qinq looks up {s_vlan -> wire S-VLAN} (egress:
+ * s_vlan -> wire). Returns 0 when the entry fits, or has no config to check
+ * against (warning), -1 when it contradicts the configured S-VLAN. */
+static int check_s_xlate_relation(__u8 dir, __u16 from, __u16 to,
+                                  const char *ifname, __u32 ifindex)
+{
+    struct rs_qinq_config qcfg;
+    int cfg_fd;
+
+    cfg_fd = open_map_quiet(RS_QINQ_CONFIG_MAP);
+    if (cfg_fd < 0 || bpf_map_lookup_elem(cfg_fd, &ifindex, &qcfg) < 0) {
+        RS_LOG_WARN("No QinQ config for %s: the S-VLAN translation cannot be checked against "
+                    "the port's S-VLAN; run set-qinq first (ingress <to-vlan> and egress "
+                    "<from-vlan> must be its --s-vlan)", ifname);
+        if (cfg_fd >= 0)
+            close(cfg_fd);
+        return 0;
+    }
+    close(cfg_fd);
+
+    if ((dir == RS_QINQ_XLATE_INGRESS && to != qcfg.s_vlan) ||
+        (dir == RS_QINQ_XLATE_EGRESS && from != qcfg.s_vlan)) {
+        RS_LOG_ERROR("QinQ %s S-VLAN translation %u -> %u on %s does not %s the port's S-VLAN %u "
+                     "(ingress: wire S-VLAN -> S-VLAN, egress: S-VLAN -> wire S-VLAN)",
+                     xlate_dir_str(dir), from, to, ifname,
+                     dir == RS_QINQ_XLATE_INGRESS ? "translate to" : "translate from",
+                     qcfg.s_vlan);
+        return -1;
+    }
+    return 0;
+}
+
+static int cmd_set_qinq_map(const char *ifname, __u8 dir, __u16 from, __u16 to, __u8 kind)
 {
     struct rs_qinq_xlate_key key = {0};
     struct rs_qinq_xlate_val val = {0};
@@ -593,6 +752,10 @@ static int cmd_set_qinq_map(const char *ifname, __u8 dir, __u16 from, __u16 to)
         return 1;
     }
 
+    if (kind == RS_QINQ_XLATE_S &&
+        check_s_xlate_relation(dir, from, to, ifname, ifindex) < 0)
+        return 1;
+
     fd = open_qinq_map(RS_QINQ_XLATE_MAP);
     if (fd < 0)
         return 1;
@@ -600,28 +763,31 @@ static int cmd_set_qinq_map(const char *ifname, __u8 dir, __u16 from, __u16 to)
     key.ifindex = ifindex;
     key.vid = from;
     key.dir = dir;
-    key.kind = RS_QINQ_XLATE_C;
+    key.kind = kind;
     val.new_vid = to;
 
     if (bpf_map_update_elem(fd, &key, &val, BPF_ANY) < 0) {
-        RS_LOG_ERROR("Failed to set QinQ %s C-VLAN translation on %s: %s",
-                     xlate_dir_str(dir), ifname, strerror(errno));
+        RS_LOG_ERROR("Failed to set QinQ %s %s translation on %s: %s",
+                     xlate_dir_str(dir), xlate_kind_long_str(kind), ifname, strerror(errno));
         close(fd);
         return 1;
     }
 
-    printf("Configured QinQ %s C-VLAN translation on %s (ifindex=%u): %u -> %u\n",
-           xlate_dir_str(dir), ifname, ifindex, from, to);
+    printf("Configured QinQ %s %s translation on %s (ifindex=%u): %u -> %u\n",
+           xlate_dir_str(dir), xlate_kind_long_str(kind), ifname, ifindex, from, to);
 
     close(fd);
     return 0;
 }
 
-static int cmd_del_qinq_map(const char *ifname, __u8 dir, __u16 from)
+/* kind < 0 deletes the entry of both kinds for (dir, from); otherwise only
+ * the given kind. Fails when nothing was deleted. */
+static int cmd_del_qinq_map(const char *ifname, __u8 dir, __u16 from, int kind)
 {
     struct rs_qinq_xlate_key key = {0};
     int fd;
     __u32 ifindex;
+    int removed = 0, failed = 0, k;
 
     ifindex = if_nametoindex(ifname);
     if (ifindex == 0) {
@@ -636,20 +802,32 @@ static int cmd_del_qinq_map(const char *ifname, __u8 dir, __u16 from)
     key.ifindex = ifindex;
     key.vid = from;
     key.dir = dir;
-    key.kind = RS_QINQ_XLATE_C;
 
-    if (bpf_map_delete_elem(fd, &key) < 0) {
-        RS_LOG_ERROR("Failed to delete QinQ %s C-VLAN translation %u on %s: %s",
-                     xlate_dir_str(dir), from, ifname, strerror(errno));
-        close(fd);
-        return 1;
+    for (k = 0; k < 2; k++) {
+        if (kind >= 0 && k != kind)
+            continue;
+        key.kind = (__u8)k;
+        if (bpf_map_delete_elem(fd, &key) == 0) {
+            printf("Deleted QinQ %s %s translation %u on %s (ifindex=%u)\n",
+                   xlate_dir_str(dir), xlate_kind_long_str(k), from, ifname, ifindex);
+            removed++;
+        } else if (errno != ENOENT) {
+            RS_LOG_WARN("Failed to delete QinQ %s %s translation %u on %s: %s",
+                        xlate_dir_str(dir), xlate_kind_long_str(k), from, ifname,
+                        strerror(errno));
+            failed++;
+        }
     }
 
-    printf("Deleted QinQ %s C-VLAN translation %u on %s (ifindex=%u)\n",
-           xlate_dir_str(dir), from, ifname, ifindex);
-
     close(fd);
-    return 0;
+
+    if (removed == 0) {
+        RS_LOG_ERROR("No QinQ %s %s translation %u on %s",
+                     xlate_dir_str(dir), kind >= 0 ? xlate_kind_long_str(kind) : "C-VLAN or S-VLAN",
+                     from, ifname);
+        return 1;
+    }
+    return failed ? 1 : 0;
 }
 
 static int cmd_show_qinq_map(const char *ifname)
@@ -672,8 +850,8 @@ static int cmd_show_qinq_map(const char *ifname)
     if (fd < 0)
         return 1;
 
-    printf("QinQ C-VLAN Translation Entries:\n");
-    printf("%-16s %-8s %-8s %-8s %s\n", "Interface", "Ifindex", "Dir", "From", "To");
+    printf("QinQ VLAN Translation Entries:\n");
+    printf("%-16s %-8s %-8s %-5s %-6s %s\n", "Interface", "Ifindex", "Dir", "Kind", "From", "To");
     printf("--------------------------------------------------------\n");
 
     if (bpf_map_get_next_key(fd, NULL, &next_key) == 0) {
@@ -685,9 +863,9 @@ static int cmd_show_qinq_map(const char *ifname)
                 bpf_map_lookup_elem(fd, &next_key, &val) == 0) {
                 if (!if_indextoname(next_key.ifindex, ifname_buf))
                     snprintf(ifname_buf, sizeof(ifname_buf), "ifindex-%u", next_key.ifindex);
-                printf("%-16s %-8u %-8s %-8u %u\n",
+                printf("%-16s %-8u %-8s %-5s %-6u %u\n",
                        ifname_buf, next_key.ifindex, xlate_dir_str(next_key.dir),
-                       next_key.vid, val.new_vid);
+                       xlate_kind_str(next_key.kind), next_key.vid, val.new_vid);
                 found++;
             }
 
@@ -698,7 +876,8 @@ static int cmd_show_qinq_map(const char *ifname)
     }
 
     if (!found)
-        printf("No QinQ C-VLAN translation entries%s%s\n", ifname ? " for " : "", ifname ? ifname : "");
+        printf("No QinQ C-VLAN translation entries%s%s (and no S-VLAN entries)\n",
+               ifname ? " for " : "", ifname ? ifname : "");
     else
         printf("\nTotal entries: %d\n", found);
 
@@ -706,16 +885,18 @@ static int cmd_show_qinq_map(const char *ifname)
     return 0;
 }
 
-/* Delete every rs_qinq_xlate_map entry of ifindex. The successor of a key is
- * fetched before the key is deleted: bpf_map_get_next_key() on a deleted key
- * restarts from the beginning of the map. */
-static int del_port_xlates(int fd, __u32 ifindex, int *removed)
+/* Delete every rs_qinq_xlate_map entry of ifindex, both kinds; the per-kind
+ * counts go to *c_removed / *s_removed. The successor of a key is fetched
+ * before the key is deleted: bpf_map_get_next_key() on a deleted key restarts
+ * from the beginning of the map. */
+static int del_port_xlates(int fd, __u32 ifindex, int *c_removed, int *s_removed)
 {
     struct rs_qinq_xlate_key key;
     struct rs_qinq_xlate_key next_key;
     int failed = 0;
 
-    *removed = 0;
+    *c_removed = 0;
+    *s_removed = 0;
 
     if (bpf_map_get_next_key(fd, NULL, &next_key) < 0)
         return 0;
@@ -727,10 +908,14 @@ static int del_port_xlates(int fd, __u32 ifindex, int *removed)
         has_next = bpf_map_get_next_key(fd, &key, &next_key) == 0;
 
         if (key.ifindex == ifindex) {
-            if (bpf_map_delete_elem(fd, &key) == 0)
-                (*removed)++;
-            else
+            if (bpf_map_delete_elem(fd, &key) == 0) {
+                if (key.kind == RS_QINQ_XLATE_S)
+                    (*s_removed)++;
+                else
+                    (*c_removed)++;
+            } else {
                 failed++;
+            }
         }
 
         if (!has_next)
@@ -745,8 +930,9 @@ static int cmd_del_qinq(const char *ifname)
     int qinq_fd = -1;
     int tpid_fd = -1;
     int xlate_fd = -1;
+    int untag_fd = -1;
     int port_fd = -1;
-    int xlates_removed = 0;
+    int c_removed = 0, s_removed = 0, untag_removed = 0;
     __u32 ifindex;
     struct rs_port_config pcfg;
 
@@ -774,8 +960,13 @@ static int cmd_del_qinq(const char *ifname)
         return 1;
     }
 
+    /* Optional: absent with a qinq module built before ABI 2.3. */
+    untag_fd = open_map_quiet(RS_QINQ_UNTAG_MAP);
+
     if (bpf_map_delete_elem(qinq_fd, &ifindex) < 0) {
         RS_LOG_ERROR("Failed to delete QinQ config for %s: %s", ifname, strerror(errno));
+        if (untag_fd >= 0)
+            close(untag_fd);
         close(xlate_fd);
         close(tpid_fd);
         close(qinq_fd);
@@ -785,18 +976,34 @@ static int cmd_del_qinq(const char *ifname)
     if (bpf_map_delete_elem(tpid_fd, &ifindex) < 0 && errno != ENOENT)
         RS_LOG_WARN("Failed to delete QinQ outer TPID for %s: %s", ifname, strerror(errno));
 
-    if (del_port_xlates(xlate_fd, ifindex, &xlates_removed) < 0)
-        RS_LOG_WARN("Failed to delete some QinQ C-VLAN translations for %s", ifname);
+    if (untag_fd >= 0) {
+        if (bpf_map_delete_elem(untag_fd, &ifindex) == 0)
+            untag_removed = 1;
+        else if (errno != ENOENT)
+            RS_LOG_WARN("Failed to delete QinQ untagged provisioning for %s: %s",
+                        ifname, strerror(errno));
+        close(untag_fd);
+    }
+
+    if (del_port_xlates(xlate_fd, ifindex, &c_removed, &s_removed) < 0)
+        RS_LOG_WARN("Failed to delete some QinQ translations for %s", ifname);
 
     port_fd = open_port_config_map();
     if (port_fd >= 0 && bpf_map_lookup_elem(port_fd, &ifindex, &pcfg) == 0) {
         pcfg.vlan_mode = RS_VLAN_MODE_OFF;
         bpf_map_update_elem(port_fd, &ifindex, &pcfg, BPF_EXIST);
         close(port_fd);
+    } else if (port_fd >= 0) {
+        close(port_fd);
     }
 
-    printf("Removed QinQ config from %s (ifindex=%u, %d C-VLAN translation entries)\n",
-           ifname, ifindex, xlates_removed);
+    printf("Removed QinQ config from %s (ifindex=%u, %d C-VLAN translation entries",
+           ifname, ifindex, c_removed);
+    if (s_removed)
+        printf(", %d S-VLAN translation entries", s_removed);
+    if (untag_removed)
+        printf(", untagged provisioning disabled");
+    printf(")\n");
 
     close(xlate_fd);
     close(tpid_fd);
@@ -814,16 +1021,26 @@ static void usage(const char *prog)
     fprintf(stderr, "  %s delete <vlan_id>\n", prog);
     fprintf(stderr, "  %s add-port <vlan_id> <ifname> [tagged|untagged]\n", prog);
     fprintf(stderr, "  %s del-port <vlan_id> <ifname>\n", prog);
-    fprintf(stderr, "  %s set-qinq <ifname> --s-vlan <id> --c-vlan-range <start>-<end> [--outer-tpid <tpid>]\n", prog);
+    fprintf(stderr, "  %s set-qinq <ifname> --s-vlan <id> --c-vlan-range <start>-<end>\n", prog);
+    fprintf(stderr, "            [--outer-tpid <tpid>] [--untagged-c-vlan <vid> [--untagged-pcp <0-7>] [--untagged-dei <0|1>]]\n");
     fprintf(stderr, "  %s show-qinq\n", prog);
     fprintf(stderr, "  %s del-qinq <ifname>\n", prog);
-    fprintf(stderr, "  %s set-qinq-map <ifname> <ingress|egress> <from-vlan> <to-vlan>\n", prog);
-    fprintf(stderr, "  %s del-qinq-map <ifname> <ingress|egress> <from-vlan>\n", prog);
+    fprintf(stderr, "  %s set-qinq-map <ifname> <ingress|egress> <from-vlan> <to-vlan> [--kind c|s]\n", prog);
+    fprintf(stderr, "  %s del-qinq-map <ifname> <ingress|egress> <from-vlan> [--kind c|s]\n", prog);
     fprintf(stderr, "  %s show-qinq-map [ifname]\n", prog);
     fprintf(stderr, "\nQinQ options:\n");
-    fprintf(stderr, "  --s-vlan / --c-vlan-range / --outer-tpid may be given in any order;\n");
+    fprintf(stderr, "  --s-vlan / --c-vlan-range / --outer-tpid / --untagged-* may be given in any order;\n");
     fprintf(stderr, "  --outer-tpid is optional (0x88A8, 0x9100 or 0x9200, decimal or 0x hex;\n");
     fprintf(stderr, "  omitted = keep the current value, or 0x88A8 if none is set).\n");
+    fprintf(stderr, "  --untagged-c-vlan admits untagged and VID-0 priority-tagged frames as that\n");
+    fprintf(stderr, "  C-VLAN (1-4094, inside --c-vlan-range; ABI 2.3); 0 disables provisioning.\n");
+    fprintf(stderr, "  Omitted = keep the current setting. --untagged-pcp (0-7) and --untagged-dei\n");
+    fprintf(stderr, "  (0|1) default to 0 and need --untagged-c-vlan.\n");
+    fprintf(stderr, "  --kind selects the translated tag of set/del-qinq-map: c = customer C-VLAN\n");
+    fprintf(stderr, "  (default), s = service S-VLAN. The data path keys an s entry on the port's\n");
+    fprintf(stderr, "  S-VLAN: ingress <to-vlan> and egress <from-vlan> must be the --s-vlan of\n");
+    fprintf(stderr, "  set-qinq (checked when the port has a QinQ config). del-qinq-map without\n");
+    fprintf(stderr, "  --kind deletes the entry of both kinds.\n");
     fprintf(stderr, "  QinQ maps exist only while the 'qinq' ingress module is loaded.\n");
     fprintf(stderr, "\nExamples:\n");
     fprintf(stderr, "  %s list\n", prog);
@@ -833,13 +1050,19 @@ static void usage(const char *prog)
     fprintf(stderr, "  %s show 10\n", prog);
     fprintf(stderr, "  %s set-qinq ens35 --s-vlan 200 --c-vlan-range 10-200\n", prog);
     fprintf(stderr, "  %s set-qinq ens35 --c-vlan-range 10-200 --s-vlan 200 --outer-tpid 0x9100\n", prog);
+    fprintf(stderr, "  %s set-qinq ens35 --s-vlan 200 --c-vlan-range 10-200 --untagged-c-vlan 10 --untagged-pcp 3\n", prog);
+    fprintf(stderr, "  %s set-qinq ens35 --s-vlan 200 --c-vlan-range 10-200 --untagged-c-vlan 0\n", prog);
     fprintf(stderr, "  %s set-qinq-map ens35 ingress 10 100\n", prog);
     fprintf(stderr, "  %s set-qinq-map ens35 egress 100 10\n", prog);
+    fprintf(stderr, "  %s set-qinq-map ens35 ingress 500 200 --kind s\n", prog);
+    fprintf(stderr, "  %s set-qinq-map ens35 egress 200 500 --kind s\n", prog);
+    fprintf(stderr, "  %s del-qinq-map ens35 ingress 500 --kind s\n", prog);
     fprintf(stderr, "  %s show-qinq\n", prog);
     fprintf(stderr, "  %s show-qinq-map ens35\n", prog);
 }
 
 /* set-qinq <ifname> --s-vlan <id> --c-vlan-range <a>-<b> [--outer-tpid <t>]
+ * [--untagged-c-vlan <v> [--untagged-pcp <p>] [--untagged-dei <d>]]
  * with the flags in any order. */
 static int run_set_qinq(int argc, char **argv)
 {
@@ -847,8 +1070,10 @@ static int run_set_qinq(int argc, char **argv)
     __u16 c_start = 0;
     __u16 c_end = 0;
     __u16 outer_tpid = 0;
+    struct untag_opts untag = {0};
     int have_s = 0, have_range = 0, have_tpid = 0;
-    int i;
+    int have_untag = 0, have_pcp = 0, have_dei = 0;
+    int i, v;
 
     if (argc < 7) {
         RS_LOG_ERROR("set-qinq requires --s-vlan <id> and --c-vlan-range <start>-<end>");
@@ -887,6 +1112,31 @@ static int run_set_qinq(int argc, char **argv)
                 return 1;
             }
             have_tpid++;
+        } else if (strcmp(argv[i], "--untagged-c-vlan") == 0) {
+            v = parse_uint_range(argv[i + 1], 4094);
+            if (v < 0) {
+                RS_LOG_ERROR("Invalid --untagged-c-vlan value: %s (expected 0 = disabled, "
+                             "or 1-4094)", argv[i + 1]);
+                return 1;
+            }
+            untag.c_vlan = (__u16)v;
+            have_untag++;
+        } else if (strcmp(argv[i], "--untagged-pcp") == 0) {
+            v = parse_uint_range(argv[i + 1], 7);
+            if (v < 0) {
+                RS_LOG_ERROR("Invalid --untagged-pcp value: %s (expected 0-7)", argv[i + 1]);
+                return 1;
+            }
+            untag.pcp = (__u8)v;
+            have_pcp++;
+        } else if (strcmp(argv[i], "--untagged-dei") == 0) {
+            v = parse_uint_range(argv[i + 1], 1);
+            if (v < 0) {
+                RS_LOG_ERROR("Invalid --untagged-dei value: %s (expected 0 or 1)", argv[i + 1]);
+                return 1;
+            }
+            untag.dei = (__u8)v;
+            have_dei++;
         } else {
             RS_LOG_ERROR("Unknown option for set-qinq: %s", argv[i]);
             usage(argv[0]);
@@ -899,14 +1149,35 @@ static int run_set_qinq(int argc, char **argv)
                      "and at most one --outer-tpid");
         return 1;
     }
+    if (have_untag > 1 || have_pcp > 1 || have_dei > 1) {
+        RS_LOG_ERROR("set-qinq takes at most one --untagged-c-vlan, --untagged-pcp "
+                     "and --untagged-dei");
+        return 1;
+    }
+    if ((have_pcp || have_dei) && !have_untag) {
+        RS_LOG_ERROR("--untagged-pcp / --untagged-dei need --untagged-c-vlan");
+        return 1;
+    }
 
-    return cmd_set_qinq(argv[2], s_vlan, c_start, c_end, have_tpid ? &outer_tpid : NULL);
+    return cmd_set_qinq(argv[2], s_vlan, c_start, c_end, have_tpid ? &outer_tpid : NULL,
+                        have_untag ? &untag : NULL);
 }
 
+/* set-qinq-map <ifname> <dir> <from> <to> [--kind c|s]
+ * del-qinq-map <ifname> <dir> <from> [--kind c|s]
+ * show-qinq-map [ifname]
+ * The --kind flag is accepted as "--kind <c|s>" (one or two argv slots) after
+ * the positional arguments; it defaults to c for set-qinq-map and to "both
+ * kinds" for del-qinq-map. */
 static int run_qinq_map_cmd(int argc, char **argv)
 {
     const char *cmd = argv[1];
-    __u8 dir;
+    int is_set = strcmp(cmd, "set-qinq-map") == 0;
+    int npos = is_set ? 6 : 5;          /* argv[0..npos-1]: prog cmd ifname dir [from to] */
+    const char *kind_val = NULL;
+    __u8 dir, kind = RS_QINQ_XLATE_C;
+    __u16 from = 0;
+    __u16 to = 0;
 
     if (strcmp(cmd, "show-qinq-map") == 0) {
         if (argc > 3) {
@@ -916,14 +1187,28 @@ static int run_qinq_map_cmd(int argc, char **argv)
         return cmd_show_qinq_map(argc == 3 ? argv[2] : NULL);
     }
 
-    if ((strcmp(cmd, "set-qinq-map") == 0 && argc != 6) ||
-        (strcmp(cmd, "del-qinq-map") == 0 && argc != 5)) {
+    if (argc == npos + 1) {
+        if (strncmp(argv[npos], "--kind=", 7) == 0)
+            kind_val = argv[npos] + 7;
+    } else if (argc == npos + 2) {
+        if (strcmp(argv[npos], "--kind") == 0)
+            kind_val = argv[npos + 1];
+    } else if (argc != npos) {
         usage(argv[0]);
         return 1;
     }
 
-    __u16 from = 0;
-    __u16 to = 0;
+    if (argc > npos) {
+        if (!kind_val) {
+            RS_LOG_ERROR("Unknown option for %s: %s (only --kind c|s is accepted after the "
+                         "positional arguments)", cmd, argv[npos]);
+            return 1;
+        }
+        if (parse_xlate_kind(kind_val, &kind) < 0) {
+            RS_LOG_ERROR("Invalid --kind value '%s' (expected c or s)", kind_val);
+            return 1;
+        }
+    }
 
     if (parse_xlate_dir(argv[3], &dir) < 0) {
         RS_LOG_ERROR("Invalid direction '%s' (expected ingress or egress)", argv[3]);
@@ -933,15 +1218,15 @@ static int run_qinq_map_cmd(int argc, char **argv)
         RS_LOG_ERROR("Invalid <from-vlan>: %s (expected 1-4094)", argv[4]);
         return 1;
     }
-    if (strcmp(cmd, "set-qinq-map") == 0) {
+    if (is_set) {
         if (parse_vlan_id(argv[5], &to) < 0) {
             RS_LOG_ERROR("Invalid <to-vlan>: %s (expected 1-4094)", argv[5]);
             return 1;
         }
-        return cmd_set_qinq_map(argv[2], dir, from, to);
+        return cmd_set_qinq_map(argv[2], dir, from, to, kind);
     }
 
-    return cmd_del_qinq_map(argv[2], dir, from);
+    return cmd_del_qinq_map(argv[2], dir, from, argc > npos ? (int)kind : -1);
 }
 
 int main(int argc, char **argv)

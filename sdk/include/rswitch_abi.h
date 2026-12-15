@@ -54,11 +54,11 @@
 /* ── ABI version ───────────────────────────────────────────────── */
 
 #define RS_ABI_VERSION_MAJOR 2
-#define RS_ABI_VERSION_MINOR 2
+#define RS_ABI_VERSION_MINOR 3
 #define RS_ABI_VERSION ((RS_ABI_VERSION_MAJOR << 16) | RS_ABI_VERSION_MINOR)
 
 #define RS_ABI_VERSION_1 ((1u << 16) | 0)  /* Historical: ABI v1.0 */
-#define RS_ABI_VERSION_2 RS_ABI_VERSION     /* Current: ABI v2.2 */
+#define RS_ABI_VERSION_2 RS_ABI_VERSION     /* Current: ABI v2.3 */
 
 #define RS_ABI_MAJOR(v) ((v) >> 16)
 #define RS_ABI_MINOR(v) ((v) & 0xFFFF)
@@ -82,6 +82,9 @@
 #define RS_CAP_QINQ_TPID            (1u << 6)  /* Per-port QinQ outer TPID (rs_qinq_tpid_map, 0x88A8/0x9100/0x9200) */
 #define RS_CAP_QINQ_CVID_XLATE      (1u << 7)  /* Per-port QinQ C-VLAN translation in/out (rs_qinq_xlate_map) */
 #define RS_CAP_QINQ_INNER_PCP_DEI   (1u << 8)  /* QinQ inner C-tag PCP/DEI carry-through on egress */
+#define RS_CAP_QINQ_SVID_XLATE      (1u << 9)  /* Per-port QinQ S-VLAN translation in/out (rs_qinq_xlate_map, kind=S) */
+#define RS_CAP_QINQ_UNTAG_PROVISION (1u << 10) /* Opt-in untagged/priority-tag auto-provisioning (rs_qinq_untag_map) */
+#define RS_CAP_QINQ_ROUTED_REBUILD  (1u << 11) /* Egress C+S rebuild from ctx metadata when no wire tag is left (routed/stripped) */
 
 /* OR of every capability this platform implements. Exposed via rs_meta. */
 #define RS_CAPS_IMPLEMENTED ( \
@@ -93,7 +96,10 @@
     RS_CAP_FAILCLOSED_TAILCALL | \
     RS_CAP_QINQ_TPID | \
     RS_CAP_QINQ_CVID_XLATE | \
-    RS_CAP_QINQ_INNER_PCP_DEI)
+    RS_CAP_QINQ_INNER_PCP_DEI | \
+    RS_CAP_QINQ_SVID_XLATE | \
+    RS_CAP_QINQ_UNTAG_PROVISION | \
+    RS_CAP_QINQ_ROUTED_REBUILD)
 
 #define RS_ABI_VERSION_STRING_MAX 32
 
@@ -104,7 +110,7 @@
  *
  * Layout is frozen for ABI MAJOR 2. `abi_major`/`abi_minor` mirror
  * RS_ABI_VERSION_MAJOR/MINOR of the running loader; `version` is a
- * NUL-terminated human-readable string (e.g. "rswitch 2.2").
+ * NUL-terminated human-readable string (e.g. "rswitch 2.3").
  * `reserved` MUST be written as 0 by this loader and MUST be ignored by
  * readers; it may be assigned by a future MINOR version.
  */
