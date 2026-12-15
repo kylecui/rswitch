@@ -226,6 +226,31 @@ RS_API_EXPERIMENTAL struct rs_module_deps {
 #define RS_VLAN_MAX_DEPTH   2       /* Q-in-Q support (802.1ad) */
 #define RS_DEFAULT_VLAN     1       /* IEEE 802.1Q default VLAN */
 
+/* ── VLAN & QinQ public ABI types ──────────────────────────────── */
+
+#ifndef __RS_VLAN_MODE_DEFINED
+#define __RS_VLAN_MODE_DEFINED
+/* ABI public type: port VLAN operating mode */
+RS_API_STABLE enum rs_vlan_mode {
+    RS_VLAN_MODE_OFF    = 0,    /* No VLAN processing */
+    RS_VLAN_MODE_ACCESS = 1,    /* Access port (untagged only) */
+    RS_VLAN_MODE_TRUNK  = 2,    /* Trunk port (tagged + native) */
+    RS_VLAN_MODE_HYBRID = 3,    /* Hybrid port (complex rules) */
+    RS_VLAN_MODE_QINQ   = 4,    /* Q-in-Q (802.1ad) */
+};
+#endif
+
+#ifndef __RS_QINQ_CONFIG_DEFINED
+#define __RS_QINQ_CONFIG_DEFINED
+/* ABI public type: per-port QinQ (802.1ad) configuration */
+RS_API_STABLE struct rs_qinq_config {
+    __u16 s_vlan;
+    __u16 c_vlan_start;
+    __u16 c_vlan_end;
+    __u16 pad;
+};
+#endif
+
 /* ── Verifier-safe offset masks ────────────────────────────────── */
 
 #define RS_L2_OFFSET_MASK  0x00   /* L2 always at offset 0 */

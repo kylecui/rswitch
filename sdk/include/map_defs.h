@@ -20,14 +20,7 @@
 #endif
 
 #include "uapi.h"
-
-/* VLAN mode enumeration */
-enum rs_vlan_mode {
-    RS_VLAN_MODE_OFF = 0,       /* No VLAN processing */
-    RS_VLAN_MODE_ACCESS = 1,    /* Access port (untagged only) */
-    RS_VLAN_MODE_TRUNK = 2,     /* Trunk port (tagged + native) */
-    RS_VLAN_MODE_HYBRID = 3     /* Hybrid port (complex rules) */
-};
+#include "rswitch_abi.h"
 
 /* Port configuration
  * 
