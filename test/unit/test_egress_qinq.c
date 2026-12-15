@@ -21,6 +21,9 @@
  *       rs_prog_chain exist (the maps the program depends on)
  *   E4  test-run is attempted; if the kernel supports it the result is
  *       reported so a future kernel upgrade turns this into real coverage
+ *   E5  rs_qinq_tpid_map / rs_qinq_xlate_map exist with the shared UAPI
+ *       layout and capacity (per-port outer TPID, C-VLAN translation)
+ *   E6  entries round-trip through both maps with the UAPI key/value
  */
 #include <errno.h>
 #include <stdint.h>
@@ -34,6 +37,8 @@
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 
+#include <rswitch_qinq_uapi.h>
+
 #include "../../user/common/rs_log.h"
 
 #include "rs_test.h"
@@ -45,6 +50,10 @@ struct rs_qinq_config {
     __u16 c_vlan_end;
     __u16 pad;
 };
+
+/* Mirrors RS_MAX_INTERFACES (rswitch_abi.h redefines rs_ctx, which rs_test.h
+ * already provides, so it cannot be included here). */
+#define RS_MAX_INTERFACES_MIRROR 256
 
 static const char *g_obj_path;
 static struct bpf_object *g_obj;
@@ -153,6 +162,84 @@ RS_TEST(test_e3_dependency_maps_present)
                      sizeof(__u32), 0);
 }
 
+/* E5: the G3 maps the program reads must match the shared UAPI layout and
+ * capacity; a silent resize would make the loader write garbage or fail. */
+RS_TEST(test_e5_qinq_tpid_xlate_maps_shape)
+{
+    struct bpf_map *tpid_map, *xlate_map;
+
+    RS_ASSERT(g_obj != NULL);
+    if (!g_obj)
+        return;
+
+    assert_map_shape(g_obj, "rs_qinq_tpid_map", BPF_MAP_TYPE_HASH,
+                     sizeof(__u32), sizeof(struct rs_qinq_tpid_cfg));
+    assert_map_shape(g_obj, "rs_qinq_xlate_map", BPF_MAP_TYPE_HASH,
+                     sizeof(struct rs_qinq_xlate_key), sizeof(struct rs_qinq_xlate_val));
+
+    tpid_map = bpf_object__find_map_by_name(g_obj, "rs_qinq_tpid_map");
+    xlate_map = bpf_object__find_map_by_name(g_obj, "rs_qinq_xlate_map");
+    RS_ASSERT(tpid_map && xlate_map);
+    if (!tpid_map || !xlate_map)
+        return;
+    RS_ASSERT_EQ(bpf_map__max_entries(tpid_map), RS_MAX_INTERFACES_MIRROR);
+    RS_ASSERT_EQ(bpf_map__max_entries(xlate_map), RS_MAX_QINQ_XLATES);
+}
+
+/* E6: per-port TPID and an egress C-VLAN translation entry round-trip with
+ * the UAPI key/value; the other direction is a different key. */
+RS_TEST(test_e6_qinq_tpid_xlate_roundtrip)
+{
+    struct bpf_map *tpid_map, *xlate_map;
+    struct rs_qinq_tpid_cfg tpid_in = { .outer_tpid = RS_QINQ_TPID_9100, .reserved = 0 };
+    struct rs_qinq_tpid_cfg tpid_out;
+    struct rs_qinq_xlate_key key = {
+        .ifindex = 5,
+        .vid     = 100,
+        .dir     = RS_QINQ_XLATE_EGRESS,
+        .kind    = RS_QINQ_XLATE_C,
+    };
+    struct rs_qinq_xlate_val val_in = { .new_vid = 1000, .reserved = 0 };
+    struct rs_qinq_xlate_val val_out;
+    __u32 ifindex = 5;
+    int tfd, xfd;
+
+    RS_ASSERT(g_obj != NULL);
+    if (!g_obj)
+        return;
+
+    tpid_map = bpf_object__find_map_by_name(g_obj, "rs_qinq_tpid_map");
+    xlate_map = bpf_object__find_map_by_name(g_obj, "rs_qinq_xlate_map");
+    RS_ASSERT(tpid_map && xlate_map);
+    if (!tpid_map || !xlate_map)
+        return;
+    tfd = bpf_map__fd(tpid_map);
+    xfd = bpf_map__fd(xlate_map);
+
+    RS_ASSERT_OK(bpf_map_update_elem(tfd, &ifindex, &tpid_in, BPF_ANY));
+    memset(&tpid_out, 0xAA, sizeof(tpid_out));
+    RS_ASSERT_OK(bpf_map_lookup_elem(tfd, &ifindex, &tpid_out));
+    RS_ASSERT_EQ(tpid_out.outer_tpid, RS_QINQ_TPID_9100);
+
+    RS_ASSERT_OK(bpf_map_update_elem(xfd, &key, &val_in, BPF_ANY));
+    memset(&val_out, 0xAA, sizeof(val_out));
+    RS_ASSERT_OK(bpf_map_lookup_elem(xfd, &key, &val_out));
+    RS_ASSERT_EQ(val_out.new_vid, 1000);
+
+    /* Same ifindex/vid, other direction: no entry (identity translation). */
+    key.dir = RS_QINQ_XLATE_INGRESS;
+    RS_ASSERT_EQ(bpf_map_lookup_elem(xfd, &key, &val_out), -ENOENT);
+    /* Other port: no entry either. */
+    key.dir = RS_QINQ_XLATE_EGRESS;
+    key.ifindex = 6;
+    RS_ASSERT_EQ(bpf_map_lookup_elem(xfd, &key, &val_out), -ENOENT);
+
+    key.ifindex = 5;
+    RS_ASSERT_OK(bpf_map_delete_elem(xfd, &key));
+    RS_ASSERT_EQ(bpf_map_lookup_elem(xfd, &key, &val_out), -ENOENT);
+    RS_ASSERT_EQ(bpf_map_lookup_elem(tfd, &ifindex, &tpid_out), 0);
+}
+
 /* Populate by egress_ifindex, then attempt the kernel test-run path.
  * When the kernel rejects it (-EINVAL) we record that outcome instead of
  * faking a pass; the tag-rewrite assertions are deferred to the lab smoke. */
@@ -235,6 +322,8 @@ RS_TEST_SUITE_BEGIN()
     RS_RUN_TEST(test_e2_qinq_config_map_shape);
     RS_RUN_TEST(test_e3_dependency_maps_present);
     RS_RUN_TEST(test_e4_test_run_attempt);
+    RS_RUN_TEST(test_e5_qinq_tpid_xlate_maps_shape);
+    RS_RUN_TEST(test_e6_qinq_tpid_xlate_roundtrip);
 
     if (g_obj)
         bpf_object__close(g_obj);

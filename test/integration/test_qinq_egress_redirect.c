@@ -19,28 +19,42 @@
  * ever written to /sys/fs/bpf.
  *
  * CAPTURE CAVEAT: __netif_receive_skb_core() runs skb_vlan_untag() on in-band
- * 802.1Q/802.1ad frames before the ptype_all (AF_PACKET) taps, so the outer
- * tag never appears in the captured bytes.  The capture socket therefore
+ * 802.1Q/802.1ad frames before the ptype_all (AF_PACKET) taps, so a 0x88A8
+ * outer tag never appears in the captured bytes.  The capture socket therefore
  * enables PACKET_AUXDATA and the test asserts on the reconstructed wire frame
  * (in-band bytes + tp_vlan_tpid/tp_vlan_tci).  Plain recvfrom() sees
- * [eth][0x8100 50][IPv4] and would wrongly report a missing S-tag.
+ * [eth][0x8100 50][IPv4] and would wrongly report a missing S-tag.  A 0x9100 /
+ * 0x9200 outer tag is NOT lifted on this kernel: the tap sees the whole wire
+ * frame in-band and no auxdata tag.  The reconstruction handles both forms and
+ * every assertion is made on the reconstructed wire frame.
  *
- * TEST VECTOR (deterministic)
- * ---------------------------
- *   rs_ctx (per-CPU, every CPU):   egress_ifindex=out0, ingress_vlan=50,
- *                                  egress_vlan=0, vlan_depth=2,
- *                                  vlan_ids[0]=200, vlan_ids[1]=50,
- *                                  l3_offset=22, l4_offset=42, prio=1
- *   rs_port_config_map[out0]:      enabled=1, vlan_mode=QINQ(4)
- *   rs_qinq_config_map[out0]:      s_vlan=300, c_vlan_start=10, c_vlan_end=99
- *   injected frame:                dst|src|0x88A8 (1<<13)|200|0x8100 (1<<13)|50|IPv4|TCP|payload
- *   expected on out1:              dst|src|0x88A8 (1<<13)|300|0x8100 (1<<13)|50|IPv4|TCP|payload
- *                                  (same length: pop 2 + push 2; S-VLAN replaced
- *                                  by the egress config, C-VLAN and PCP as the
- *                                  module writes them, payload byte-identical)
- *   negative:                      c_vlan range 60..99 -> C-VLAN 50 out of
- *                                  range -> XDP_DROP, no frame on out1
- *   pcp source:                    same frame, ctx->prio=5 -> both tags PCP 5
+ * TEST VECTORS (deterministic, see g_vecs[])
+ * ------------------------------------------
+ * Every vector injects one frame on in0 with a per-CPU rs_ctx template and
+ * the egress maps programmed for out0:
+ *   rs_ctx (all CPUs):       egress_ifindex=out0, ingress_vlan=<internal
+ *                            C-VLAN>, egress_vlan=0, vlan_depth/ids and
+ *                            l3/l4 offsets as the dispatcher records them for
+ *                            the injected frame, prio=<vector>
+ *   rs_port_config_map[out0] vlan_mode=QINQ (TRUNK for the pass-through vector)
+ *   rs_qinq_config_map[out0] s_vlan=300, c_vlan=10..99 unless stated
+ *   rs_qinq_tpid_map[out0]   outer TPID, absent unless stated (=> 0x88A8)
+ *   rs_qinq_xlate_map        EGRESS C-VLAN translations of out0, none unless
+ *                            stated (=> identity)
+ *
+ * The module always re-emits [outer TPID, S-VLAN, ctx->prio PCP, wire outer
+ * DEI][0x8100, wire C-VLAN, wire inner PCP/DEI] followed by the untouched
+ * L3 payload:
+ *   outer TPID   per port (rs_qinq_tpid_map), 0x88A8 when absent or 0
+ *   outer VID    rs_qinq_config_map[out0].s_vlan
+ *   outer PCP    rs_ctx->prio
+ *   outer DEI    DEI of the outer tag found on the wire before the pop
+ *                (0 when the frame had no outer tag)
+ *   inner VID    EGRESS translation of the internal C-VLAN, identity by
+ *                default; the C-range is checked on the resulting wire VID
+ *   inner PCP/DEI  taken from the wire inner (0x8100) tag before the pop;
+ *                without an inner tag: PCP = rs_ctx->prio, DEI = 0
+ * The pop accepts 0x8100 / 0x88A8 / 0x9100 / 0x9200 outer TPIDs.
  *
  * HOW TO RUN
  * ----------
@@ -78,11 +92,15 @@
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 
+#include <rswitch_qinq_uapi.h>
+
 #include "../unit/test_packets.h"
 
 /* Replicated ABI: must match bpf/core/uapi.h and bpf/core/map_defs.h.  Sizes
  * are checked against the loaded maps' value_size before anything is written,
- * so a layout drift fails loudly instead of populating garbage. */
+ * so a layout drift fails loudly instead of populating garbage.
+ * (rswitch_abi.h defines struct rs_ctx itself, so it cannot be included next
+ * to these copies.) */
 struct rs_layers {
     __u16 eth_proto;
     __u16 vlan_ids[2];
@@ -155,7 +173,8 @@ struct rs_qinq_config {
     __u16 pad;
 };
 
-#define RS_VLAN_MODE_QINQ 4
+#define RS_VLAN_MODE_TRUNK 2
+#define RS_VLAN_MODE_QINQ  4
 
 #define T_S_VLAN_IN     200
 #define T_C_VLAN        50
@@ -167,13 +186,13 @@ struct rs_qinq_config {
 #define T_IN_PCP        1
 #define T_PRIO          1
 #define T_PRIO_ALT      5
-#define T_L3_OFFSET     22
-#define T_L4_OFFSET     42
 #define T_PAYLOAD       "QINQ-E2E-PAYLOAD"
 #define T_PAYLOAD_LEN   16
 
 #define TPID_8021AD     0x88A8
 #define TPID_8021Q      0x8100
+#define TPID_9100       0x9100
+#define TPID_9200       0x9200
 
 #define POS_TIMEOUT_MS  2000
 #define NEG_TIMEOUT_MS  1500
@@ -195,6 +214,7 @@ static int g_links_created;
 static const char *g_ip = "ip";
 static volatile sig_atomic_t g_interrupted;
 static int g_pass, g_fail;
+static int g_vec_total, g_vec_failed;
 
 static void check(int ok, const char *what, const char *fmt, ...)
 {
@@ -255,6 +275,14 @@ static unsigned rd_be16(const unsigned char *p)
     return ((unsigned)p[0] << 8) | p[1];
 }
 
+static void wr_be16(unsigned char *p, unsigned v)
+{
+    p[0] = (unsigned char)(v >> 8);
+    p[1] = (unsigned char)(v & 0xff);
+}
+
+#define TCI(pcp, dei, vid) ((((pcp) & 7) << 13) | (((dei) & 1) << 12) | ((vid) & 0x0fff))
+
 static int run_cmd(const char *fmt, ...)
 {
     char cmd[512];
@@ -274,7 +302,7 @@ static int run_cmd(const char *fmt, ...)
 static const char *find_ip(void)
 {
     static const char *const cands[] = {"/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip",
-                                        "/bin/ip", "ip", NULL};
+                                         "/bin/ip", "ip", NULL};
     int i;
 
     for (i = 0; cands[i]; i++) {
@@ -373,7 +401,7 @@ static struct bpf_object *load_unpinned(const char *path)
 }
 
 static struct bpf_map *must_map(struct bpf_object *obj, const char *name, __u32 key_sz,
-                                __u32 value_sz)
+                                 __u32 value_sz)
 {
     struct bpf_map *map = bpf_object__find_map_by_name(obj, name);
     __u32 ks, vs;
@@ -409,24 +437,33 @@ static int populate_ctx_all_cpus(int map_fd, __u32 value_size, const struct rs_c
     return ret;
 }
 
-static void fill_ctx(struct rs_ctx *c, __u8 prio)
+/* The devmap egress program runs on one CPU: find the per-CPU rs_ctx slot
+ * that no longer equals the template (0 found, -1 none / error). */
+static int lookup_modified_ctx(int map_fd, __u32 value_size, const struct rs_ctx *tmpl,
+                               struct rs_ctx *out)
 {
-    memset(c, 0, sizeof(*c));
-    c->ifindex = g_in1_idx;
-    c->parsed = 1;
-    c->layers.eth_proto = htons(0x0800);
-    c->layers.ip_proto = 6;
-    c->layers.vlan_depth = 2;
-    c->layers.vlan_ids[0] = T_S_VLAN_IN;
-    c->layers.vlan_ids[1] = T_C_VLAN;
-    c->layers.l3_offset = T_L3_OFFSET;
-    c->layers.l4_offset = T_L4_OFFSET;
-    c->layers.payload_offset = T_L4_OFFSET + 20;
-    c->layers.payload_len = T_PAYLOAD_LEN;
-    c->ingress_vlan = T_C_VLAN;
-    c->egress_vlan = 0;
-    c->prio = prio;
-    c->egress_ifindex = g_out0_idx;
+    int ncpus = libbpf_num_possible_cpus();
+    size_t stride = (size_t)((value_size + 7U) & ~7U);
+    unsigned char *vals;
+    __u32 key = 0;
+    int i, found = -1;
+
+    if (ncpus < 1)
+        ncpus = 1;
+    vals = calloc((size_t)ncpus, stride);
+    if (!vals)
+        return -1;
+    if (bpf_map_lookup_elem(map_fd, &key, vals) == 0) {
+        for (i = 0; i < ncpus; i++) {
+            if (memcmp(vals + (size_t)i * stride, tmpl, sizeof(*tmpl)) != 0) {
+                memcpy(out, vals + (size_t)i * stride, sizeof(*out));
+                found = 0;
+                break;
+            }
+        }
+    }
+    free(vals);
+    return found;
 }
 
 static unsigned short ipv4_csum(const unsigned char *ip, size_t len)
@@ -441,45 +478,382 @@ static unsigned short ipv4_csum(const unsigned char *ip, size_t len)
     return (unsigned short)(~sum & 0xffff);
 }
 
-static size_t build_injected_frame(unsigned char *buf, size_t buflen)
-{
-    struct test_pkt_qinq_ipv4_tcp pkt;
-    size_t len = sizeof(pkt) + T_PAYLOAD_LEN;
-    struct test_ipv4_hdr *ip;
+/* ── test vectors ──────────────────────────────────────────────────────── */
 
+/* A VLAN tag on the wire; tpid == 0 means the tag is absent. */
+struct tag {
+    unsigned tpid;
+    unsigned tci;
+};
+
+#define TAG(tpid_, pcp_, dei_, vid_) { (tpid_), TCI((pcp_), (dei_), (vid_)) }
+#define NO_TAG { 0, 0 }
+
+/* rs_qinq_xlate_map entry.  port: 0 = out0 (the egress port under test),
+ * 1 = another interface (in1).  dir: RS_QINQ_XLATE_EGRESS / _INGRESS. */
+struct xlate_spec {
+    __u16 from;
+    __u16 to;
+    __u8 dir;
+    __u8 port;
+};
+
+#define XL_OUT0  0
+#define XL_OTHER 1
+#define XL_END   { 0, 0, 0, 0 }
+
+enum vec_expect {
+    EXPECT_UNSET = 0,
+    EXPECT_FRAME,
+    EXPECT_DROP,
+};
+
+struct e2e_vec {
+    const char *title;
+    const char *why;
+    struct tag in_outer;
+    struct tag in_inner;
+    __u8 ctx_prio;               /* rs_ctx->prio */
+    __u16 ctx_c_vlan;            /* rs_ctx->ingress_vlan (internal C-VLAN); 0 = T_C_VLAN */
+    __u8 port_mode;              /* out0 vlan_mode; 0 = QINQ */
+    __u8 no_qcfg;                /* 1 = no rs_qinq_config_map entry for out0 */
+    __u16 s_vlan;                /* 0 = T_S_VLAN_OUT */
+    __u16 c_lo, c_hi;            /* 0 = T_C_RANGE_LO / T_C_RANGE_HI */
+    __u16 egress_tpid;           /* rs_qinq_tpid_map[out0].outer_tpid; 0 = no entry */
+    __u8 tpid_zero_entry;        /* 1 = entry present with outer_tpid == 0 */
+    struct xlate_spec xlates[4]; /* XL_END terminated */
+    enum vec_expect expect;
+    __u8 passthrough;            /* 1 = expected wire frame == injected frame */
+    struct tag exp_outer;
+    struct tag exp_inner;
+};
+
+static const struct e2e_vec g_vecs[] = {
+    /* ── base: the pre-existing rewrite that must keep working ── */
+    {
+        .title = "case 1: positive - S-VLAN 200 rewritten to 300, C-VLAN 50 kept",
+        .why = "pop 2 / push 2 with the default maps",
+        .in_outer = TAG(TPID_8021AD, T_IN_PCP, 0, T_S_VLAN_IN),
+        .in_inner = TAG(TPID_8021Q, T_IN_PCP, 0, T_C_VLAN),
+        .ctx_prio = T_PRIO,
+        .exp_outer = TAG(TPID_8021AD, T_PRIO, 0, T_S_VLAN_OUT),
+        .exp_inner = TAG(TPID_8021Q, T_IN_PCP, 0, T_C_VLAN),
+        .expect = EXPECT_FRAME,
+    },
+    {
+        .title = "case 2: negative - C-VLAN 50 outside c_vlan range 60..99",
+        .why = "wire C-VLAN 50 is outside rs_qinq_config_map[out0].c_vlan",
+        .in_outer = TAG(TPID_8021AD, T_IN_PCP, 0, T_S_VLAN_IN),
+        .in_inner = TAG(TPID_8021Q, T_IN_PCP, 0, T_C_VLAN),
+        .ctx_prio = T_PRIO,
+        .c_lo = T_C_NEG_LO,
+        .c_hi = T_C_NEG_HI,
+        .expect = EXPECT_DROP,
+    },
+    {
+        .title = "case 3: ctx->prio=5 => outer PCP 5, inner PCP stays 1 (wire tag)",
+        .why = "inner PCP/DEI come from the wire inner tag, only the outer PCP follows rs_ctx->prio",
+        .in_outer = TAG(TPID_8021AD, T_IN_PCP, 0, T_S_VLAN_IN),
+        .in_inner = TAG(TPID_8021Q, T_IN_PCP, 0, T_C_VLAN),
+        .ctx_prio = T_PRIO_ALT,
+        .exp_outer = TAG(TPID_8021AD, T_PRIO_ALT, 0, T_S_VLAN_OUT),
+        .exp_inner = TAG(TPID_8021Q, T_IN_PCP, 0, T_C_VLAN),
+        .expect = EXPECT_FRAME,
+    },
+
+    /* ── A: per-port outer TPID (rs_qinq_tpid_map) ── */
+    {
+        .title = "A1: egress TPID 0x9100 => outer tag emitted as 0x9100, inner stays 0x8100",
+        .why = "rs_qinq_tpid_map[out0].outer_tpid = 0x9100 selects the pushed outer TPID",
+        .in_outer = TAG(TPID_8021AD, T_IN_PCP, 0, T_S_VLAN_IN),
+        .in_inner = TAG(TPID_8021Q, T_IN_PCP, 0, T_C_VLAN),
+        .ctx_prio = T_PRIO,
+        .egress_tpid = TPID_9100,
+        .exp_outer = TAG(TPID_9100, T_PRIO, 0, T_S_VLAN_OUT),
+        .exp_inner = TAG(TPID_8021Q, T_IN_PCP, 0, T_C_VLAN),
+        .expect = EXPECT_FRAME,
+    },
+    {
+        .title = "A2: egress TPID 0x9200 => outer tag emitted as 0x9200",
+        .why = "0x9200 is the other accepted outer TPID",
+        .in_outer = TAG(TPID_8021AD, T_IN_PCP, 0, T_S_VLAN_IN),
+        .in_inner = TAG(TPID_8021Q, T_IN_PCP, 0, T_C_VLAN),
+        .ctx_prio = T_PRIO,
+        .egress_tpid = TPID_9200,
+        .exp_outer = TAG(TPID_9200, T_PRIO, 0, T_S_VLAN_OUT),
+        .exp_inner = TAG(TPID_8021Q, T_IN_PCP, 0, T_C_VLAN),
+        .expect = EXPECT_FRAME,
+    },
+    {
+        .title = "A3: input outer TPID 0x9100 (pop accepts it), egress default => re-emitted as 0x88A8",
+        .why = "the pop accepts 0x9100; no rs_qinq_tpid_map entry means 0x88A8 on the push",
+        .in_outer = TAG(TPID_9100, 3, 1, T_S_VLAN_IN),
+        .in_inner = TAG(TPID_8021Q, 6, 0, T_C_VLAN),
+        .ctx_prio = 2,
+        .exp_outer = TAG(TPID_8021AD, 2, 1, T_S_VLAN_OUT),
+        .exp_inner = TAG(TPID_8021Q, 6, 0, T_C_VLAN),
+        .expect = EXPECT_FRAME,
+    },
+    {
+        .title = "A4: input outer TPID 0x9200 accepted, egress TPID 0x9100 => re-emitted as 0x9100",
+        .why = "pop side takes 0x9200, push side uses the configured 0x9100",
+        .in_outer = TAG(TPID_9200, 3, 0, T_S_VLAN_IN),
+        .in_inner = TAG(TPID_8021Q, 6, 1, T_C_VLAN),
+        .ctx_prio = 4,
+        .egress_tpid = TPID_9100,
+        .exp_outer = TAG(TPID_9100, 4, 0, T_S_VLAN_OUT),
+        .exp_inner = TAG(TPID_8021Q, 6, 1, T_C_VLAN),
+        .expect = EXPECT_FRAME,
+    },
+    {
+        .title = "A5: rs_qinq_tpid_map entry with outer_tpid 0 => default 0x88A8",
+        .why = "an entry of 0 is the documented 'use the default', not an error",
+        .in_outer = TAG(TPID_8021AD, T_IN_PCP, 0, T_S_VLAN_IN),
+        .in_inner = TAG(TPID_8021Q, T_IN_PCP, 0, T_C_VLAN),
+        .ctx_prio = T_PRIO,
+        .tpid_zero_entry = 1,
+        .exp_outer = TAG(TPID_8021AD, T_PRIO, 0, T_S_VLAN_OUT),
+        .exp_inner = TAG(TPID_8021Q, T_IN_PCP, 0, T_C_VLAN),
+        .expect = EXPECT_FRAME,
+    },
+    {
+        .title = "A6: input and egress both on 0x9100 => outer TPID/TCI rewritten in place",
+        .why = "0x9100 in, 0x9100 out: S-VLAN 200 -> 300 is the only outer change",
+        .in_outer = TAG(TPID_9100, 3, 1, T_S_VLAN_IN),
+        .in_inner = TAG(TPID_8021Q, 2, 0, T_C_VLAN),
+        .ctx_prio = 3,
+        .egress_tpid = TPID_9100,
+        .exp_outer = TAG(TPID_9100, 3, 1, T_S_VLAN_OUT),
+        .exp_inner = TAG(TPID_8021Q, 2, 0, T_C_VLAN),
+        .expect = EXPECT_FRAME,
+    },
+
+    /* ── B: egress C-VLAN translation (rs_qinq_xlate_map, EGRESS dir) ── */
+    {
+        .title = "B1: egress C-VLAN translation 100 -> 1000 (range 10..1999)",
+        .why = "internal VID 100 is looked up EGRESS/C and emitted as wire VID 1000; PCP/DEI kept",
+        .in_outer = TAG(TPID_8021AD, 3, 1, T_S_VLAN_IN),
+        .in_inner = TAG(TPID_8021Q, 6, 1, 100),
+        .ctx_prio = 5,
+        .ctx_c_vlan = 100,
+        .c_hi = 1999,
+        .xlates = { { 100, 1000, RS_QINQ_XLATE_EGRESS, XL_OUT0 }, XL_END },
+        .exp_outer = TAG(TPID_8021AD, 5, 1, T_S_VLAN_OUT),
+        .exp_inner = TAG(TPID_8021Q, 6, 1, 1000),
+        .expect = EXPECT_FRAME,
+    },
+    {
+        .title = "B2: negative - egress translation 50 -> 250 lands outside c_vlan range 10..99",
+        .why = "the C-range is checked on the wire VID after translation",
+        .in_outer = TAG(TPID_8021AD, T_IN_PCP, 0, T_S_VLAN_IN),
+        .in_inner = TAG(TPID_8021Q, T_IN_PCP, 0, T_C_VLAN),
+        .ctx_prio = T_PRIO,
+        .xlates = { { 50, 250, RS_QINQ_XLATE_EGRESS, XL_OUT0 }, XL_END },
+        .expect = EXPECT_DROP,
+    },
+    {
+        .title = "B3: entries of another port or the INGRESS direction do not apply",
+        .why = "rs_qinq_xlate_map is keyed on {ifindex, vid, dir, kind}: inner VID stays 50",
+        .in_outer = TAG(TPID_8021AD, T_IN_PCP, 0, T_S_VLAN_IN),
+        .in_inner = TAG(TPID_8021Q, T_IN_PCP, 0, T_C_VLAN),
+        .ctx_prio = T_PRIO,
+        .xlates = { { 50, 1000, RS_QINQ_XLATE_EGRESS, XL_OTHER },
+                    { 50, 777, RS_QINQ_XLATE_INGRESS, XL_OUT0 }, XL_END },
+        .exp_outer = TAG(TPID_8021AD, T_PRIO, 0, T_S_VLAN_OUT),
+        .exp_inner = TAG(TPID_8021Q, T_IN_PCP, 0, T_C_VLAN),
+        .expect = EXPECT_FRAME,
+    },
+    {
+        .title = "B4: translation 50 -> 60 keeps inner PCP 0 / DEI 0",
+        .why = "only the VID changes; inner PCP/DEI are copied from the wire inner tag",
+        .in_outer = TAG(TPID_8021AD, 3, 0, T_S_VLAN_IN),
+        .in_inner = TAG(TPID_8021Q, 0, 0, T_C_VLAN),
+        .ctx_prio = T_PRIO_ALT,
+        .xlates = { { 50, 60, RS_QINQ_XLATE_EGRESS, XL_OUT0 }, XL_END },
+        .exp_outer = TAG(TPID_8021AD, T_PRIO_ALT, 0, T_S_VLAN_OUT),
+        .exp_inner = TAG(TPID_8021Q, 0, 0, 60),
+        .expect = EXPECT_FRAME,
+    },
+
+    /* ── C: outer PCP = rs_ctx->prio, inner PCP/DEI from the wire ── */
+    {
+        .title = "C1: outer 3/1, inner 6/1, ctx->prio=5 => outer 5/1, inner 6/1",
+        .why = "outer PCP from rs_ctx, outer DEI and inner PCP/DEI from the wire before the pop",
+        .in_outer = TAG(TPID_8021AD, 3, 1, T_S_VLAN_IN),
+        .in_inner = TAG(TPID_8021Q, 6, 1, T_C_VLAN),
+        .ctx_prio = 5,
+        .exp_outer = TAG(TPID_8021AD, 5, 1, T_S_VLAN_OUT),
+        .exp_inner = TAG(TPID_8021Q, 6, 1, T_C_VLAN),
+        .expect = EXPECT_FRAME,
+    },
+    {
+        .title = "C2: single C-tag PCP 4/DEI 1 => inner 4/1 kept, outer 0x88A8 PCP 5/DEI 0",
+        .why = "no wire outer tag: outer PCP = ctx->prio, outer DEI = 0; frame grows by one tag",
+        .in_outer = NO_TAG,
+        .in_inner = TAG(TPID_8021Q, 4, 1, T_C_VLAN),
+        .ctx_prio = T_PRIO_ALT,
+        .exp_outer = TAG(TPID_8021AD, T_PRIO_ALT, 0, T_S_VLAN_OUT),
+        .exp_inner = TAG(TPID_8021Q, 4, 1, T_C_VLAN),
+        .expect = EXPECT_FRAME,
+    },
+    {
+        .title = "C3: untagged frame => both tags from ctx->prio: PCP 5 / DEI 0",
+        .why = "no wire inner tag either: inner PCP = ctx->prio, DEI = 0; frame grows by two tags",
+        .in_outer = NO_TAG,
+        .in_inner = NO_TAG,
+        .ctx_prio = T_PRIO_ALT,
+        .exp_outer = TAG(TPID_8021AD, T_PRIO_ALT, 0, T_S_VLAN_OUT),
+        .exp_inner = TAG(TPID_8021Q, T_PRIO_ALT, 0, T_C_VLAN),
+        .expect = EXPECT_FRAME,
+    },
+    {
+        .title = "C4: inner 0/0 stays 0/0 while the outer PCP follows ctx->prio=5",
+        .why = "an inner PCP of 0 is a value, not 'unset'",
+        .in_outer = TAG(TPID_8021AD, 3, 0, T_S_VLAN_IN),
+        .in_inner = TAG(TPID_8021Q, 0, 0, T_C_VLAN),
+        .ctx_prio = T_PRIO_ALT,
+        .exp_outer = TAG(TPID_8021AD, T_PRIO_ALT, 0, T_S_VLAN_OUT),
+        .exp_inner = TAG(TPID_8021Q, 0, 0, T_C_VLAN),
+        .expect = EXPECT_FRAME,
+    },
+    {
+        .title = "C5: lone S-tag with outer DEI 1 => outer DEI kept, inner falls back to ctx->prio/0",
+        .why = "a frame without a 0x8100 tag has no inner PCP/DEI to carry",
+        .in_outer = TAG(TPID_8021AD, 3, 1, T_S_VLAN_IN),
+        .in_inner = NO_TAG,
+        .ctx_prio = T_PRIO_ALT,
+        .exp_outer = TAG(TPID_8021AD, T_PRIO_ALT, 1, T_S_VLAN_OUT),
+        .exp_inner = TAG(TPID_8021Q, T_PRIO_ALT, 0, T_C_VLAN),
+        .expect = EXPECT_FRAME,
+    },
+    {
+        .title = "C6: combo - egress TPID 0x9100 + translation 50 -> 1000 + inner 6/1, outer 3/1",
+        .why = "TPID, translation and PCP/DEI carry-through compose",
+        .in_outer = TAG(TPID_8021AD, 3, 1, T_S_VLAN_IN),
+        .in_inner = TAG(TPID_8021Q, 6, 1, T_C_VLAN),
+        .ctx_prio = T_PRIO_ALT,
+        .egress_tpid = TPID_9100,
+        .c_hi = 1999,
+        .xlates = { { 50, 1000, RS_QINQ_XLATE_EGRESS, XL_OUT0 }, XL_END },
+        .exp_outer = TAG(TPID_9100, T_PRIO_ALT, 1, T_S_VLAN_OUT),
+        .exp_inner = TAG(TPID_8021Q, 6, 1, 1000),
+        .expect = EXPECT_FRAME,
+    },
+
+    /* ── pass-through and fail-closed ── */
+    {
+        .title = "N1: egress port in trunk mode => frame passes through untouched",
+        .why = "egress_qinq only touches QinQ ports",
+        .in_outer = TAG(TPID_8021AD, 3, 1, T_S_VLAN_IN),
+        .in_inner = TAG(TPID_8021Q, 6, 1, T_C_VLAN),
+        .ctx_prio = 5,
+        .port_mode = RS_VLAN_MODE_TRUNK,
+        .exp_outer = TAG(TPID_8021AD, 3, 1, T_S_VLAN_IN),
+        .exp_inner = TAG(TPID_8021Q, 6, 1, T_C_VLAN),
+        .expect = EXPECT_FRAME,
+        .passthrough = 1,
+    },
+    {
+        .title = "N2: negative - QinQ port without rs_qinq_config_map entry => drop",
+        .why = "no S-VLAN to push: the frame is dropped instead of leaving half-tagged",
+        .in_outer = TAG(TPID_8021AD, T_IN_PCP, 0, T_S_VLAN_IN),
+        .in_inner = TAG(TPID_8021Q, T_IN_PCP, 0, T_C_VLAN),
+        .ctx_prio = T_PRIO,
+        .no_qcfg = 1,
+        .expect = EXPECT_DROP,
+    },
+};
+
+static void validate_vectors(void)
+{
+    size_t i;
+
+    for (i = 0; i < sizeof(g_vecs) / sizeof(g_vecs[0]); i++) {
+        const struct e2e_vec *v = &g_vecs[i];
+
+        if (v->expect == EXPECT_UNSET)
+            DIE_ENV("vector %zu ('%s') has no .expect", i, v->title);
+        if (v->passthrough && (v->expect != EXPECT_FRAME ||
+                               v->exp_outer.tpid != v->in_outer.tpid ||
+                               v->exp_outer.tci != v->in_outer.tci ||
+                               v->exp_inner.tpid != v->in_inner.tpid ||
+                               v->exp_inner.tci != v->in_inner.tci))
+            DIE_ENV("vector %zu ('%s'): pass-through expects the injected frame back", i, v->title);
+        if (v->expect == EXPECT_FRAME && v->xlates[0].from == 0 && v->in_inner.tpid != 0 &&
+            v->exp_inner.tpid != TPID_8021Q)
+            DIE_ENV("vector %zu ('%s'): the inner tag is always re-pushed as 0x8100", i, v->title);
+    }
+}
+
+static unsigned vec_s_vlan(const struct e2e_vec *v)
+{
+    return v->s_vlan ? v->s_vlan : T_S_VLAN_OUT;
+}
+
+static unsigned vec_c_vlan(const struct e2e_vec *v)
+{
+    return v->ctx_c_vlan ? v->ctx_c_vlan : T_C_VLAN;
+}
+
+/* Ethernet + up to two tags + IPv4/TCP + payload.  A tag is TPID(2) in the
+ * ethertype slot followed by TCI(2); the last tag's "encapsulated proto"
+ * slot carries 0x0800.  Returns the frame length, *l3_off the offset of the
+ * IPv4 header (14 + 4 * tags). */
+static size_t build_frame(unsigned char *buf, size_t buflen, struct tag outer, struct tag inner,
+                          size_t *l3_off)
+{
+    struct test_pkt_ipv4_tcp pkt;
+    struct test_ipv4_hdr *ip;
+    size_t ntags = (outer.tpid ? 1 : 0) + (inner.tpid ? 1 : 0);
+    size_t off = 14 + 4 * ntags;
+    size_t len;
+
+    len = off + sizeof(pkt.ip) + sizeof(pkt.tcp) + T_PAYLOAD_LEN;
     if (buflen < len)
         DIE_ENV("frame buffer too small");
 
-    build_qinq_ipv4_tcp_pkt(&pkt, T_S_VLAN_IN, T_IN_PCP, T_C_VLAN, T_IN_PCP,
-                            0x0a000001U, 0x0a000002U, 12345, 80);
-    memcpy(pkt.eth.dst, T_DST, sizeof(T_DST));
-    memcpy(pkt.eth.src, T_SRC, sizeof(T_SRC));
-    memcpy(buf, &pkt, sizeof(pkt));
-    memcpy(buf + sizeof(pkt), T_PAYLOAD, T_PAYLOAD_LEN);
+    build_ipv4_tcp_pkt(&pkt, 0x0a000001U, 0x0a000002U, 12345, 80, 0);
+    memcpy(buf, T_DST, 6);
+    memcpy(buf + 6, T_SRC, 6);
+    if (outer.tpid) {
+        wr_be16(buf + 12, outer.tpid);
+        wr_be16(buf + 14, outer.tci);
+        wr_be16(buf + 16, inner.tpid ? inner.tpid : ETH_P_IP);
+    } else {
+        wr_be16(buf + 12, inner.tpid ? inner.tpid : ETH_P_IP);
+    }
+    if (inner.tpid) {
+        size_t o = outer.tpid ? 18 : 14;
 
-    ip = (struct test_ipv4_hdr *)(buf + T_L3_OFFSET);
-    ip->tot_len = htons(sizeof(struct test_ipv4_hdr) + sizeof(struct test_tcp_hdr) + T_PAYLOAD_LEN);
+        wr_be16(buf + o, inner.tci);
+        wr_be16(buf + o + 2, ETH_P_IP);
+    }
+    memcpy(buf + off, &pkt.ip, sizeof(pkt.ip));
+    memcpy(buf + off + sizeof(pkt.ip), &pkt.tcp, sizeof(pkt.tcp));
+    memcpy(buf + off + sizeof(pkt.ip) + sizeof(pkt.tcp), T_PAYLOAD, T_PAYLOAD_LEN);
+
+    ip = (struct test_ipv4_hdr *)(buf + off);
+    ip->tot_len = htons(sizeof(pkt.ip) + sizeof(pkt.tcp) + T_PAYLOAD_LEN);
     ip->check = 0;
     ip->check = htons(ipv4_csum((const unsigned char *)ip, sizeof(*ip)));
+
+    *l3_off = off;
     return len;
 }
 
-static void build_expected_frame(unsigned char *buf, const unsigned char *in, size_t len,
-                                 __u8 pcp)
+/* The frame out0 is expected to transmit: MACs, [outer][inner] tags, then
+ * everything of *in from the encapsulated 0x0800 in front of its IPv4 header
+ * on (two bytes before *l3_off). */
+static size_t build_expected_frame(unsigned char *buf, const unsigned char *in, size_t in_len,
+                                   size_t in_l3_off, struct tag outer, struct tag inner)
 {
-    __u16 s_tci = (__u16)((pcp & 7) << 13) | T_S_VLAN_OUT;
-    __u16 c_tci = (__u16)((pcp & 7) << 13) | T_C_VLAN;
-
-    memcpy(buf, in, 14);
-    buf[12] = TPID_8021AD >> 8;
-    buf[13] = TPID_8021AD & 0xff;
-    buf[14] = s_tci >> 8;
-    buf[15] = s_tci & 0xff;
-    buf[16] = TPID_8021Q >> 8;
-    buf[17] = TPID_8021Q & 0xff;
-    buf[18] = c_tci >> 8;
-    buf[19] = c_tci & 0xff;
-    memcpy(buf + 20, in + 20, len - 20);
+    memcpy(buf, in, 12);
+    wr_be16(buf + 12, outer.tpid);
+    wr_be16(buf + 14, outer.tci);
+    wr_be16(buf + 16, inner.tpid);
+    wr_be16(buf + 18, inner.tci);
+    memcpy(buf + 20, in + in_l3_off - 2, in_len - in_l3_off + 2);
+    return 22 + in_len - in_l3_off;
 }
 
 static int open_packet_sock(unsigned ifindex)
@@ -530,7 +904,7 @@ static ssize_t recv_frame(int fd, unsigned char *buf, size_t buflen, struct rx_m
     ssize_t n;
 
     memset(&msg, 0, sizeof(msg));
-    memset(ctl, 0, sizeof(ctl));
+    memset(&ctl, 0, sizeof(ctl));
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
     msg.msg_name = &m->from;
@@ -565,7 +939,7 @@ static ssize_t recv_frame(int fd, unsigned char *buf, size_t buflen, struct rx_m
  * traffic on the capture device (e.g. IPv6 ND) is counted in *ignored.
  * Returns 1 found, 0 timeout, -1 error. */
 static int wait_frame(int fd, int timeout_ms, unsigned char *buf, size_t buflen,
-                      struct rx_meta *m, int *ignored)
+                       struct rx_meta *m, int *ignored)
 {
     int waited = 0;
 
@@ -597,9 +971,10 @@ static int wait_frame(int fd, int timeout_ms, unsigned char *buf, size_t buflen,
 
 /* Rebuilds the frame as transmitted by out0: Ethernet address fields (12
  * bytes), the stripped outer tag (from auxdata), then everything the tap saw
- * from its own ethertype field onward (inner tag, payload). */
+ * from its own ethertype field onward (inner tag, payload).  Without auxdata
+ * (tag not lifted) the in-band bytes are already the wire frame. */
 static size_t reconstruct_wire_frame(unsigned char *wire, const unsigned char *rx,
-                                     size_t rxlen, const struct rx_meta *m)
+                                      size_t rxlen, const struct rx_meta *m)
 {
     if (!m->has_vlan_tag || rxlen < 14) {
         memcpy(wire, rx, rxlen);
@@ -637,145 +1012,312 @@ struct qinq_maps {
     int ctx_fd;
     int port_fd;
     int qinq_fd;
+    int tpid_fd;
+    int xlate_fd;
     __u32 ctx_value_size;
 };
 
-static void set_qinq_cfg(const struct qinq_maps *m, __u16 s_vlan, __u16 lo, __u16 hi)
+/* Drop every translation entry so each vector starts from identity. */
+static void clear_xlate_map(int fd)
 {
-    struct rs_qinq_config qcfg = { .s_vlan = s_vlan, .c_vlan_start = lo, .c_vlan_end = hi, .pad = 0 };
+    struct rs_qinq_xlate_key next;
 
-    if (bpf_map_update_elem(m->qinq_fd, &g_out0_idx, &qcfg, BPF_ANY))
-        DIE_ENV("rs_qinq_config_map update failed: %s", strerror(errno));
+    while (bpf_map_get_next_key(fd, NULL, &next) == 0) {
+        if (bpf_map_delete_elem(fd, &next))
+            DIE_ENV("rs_qinq_xlate_map delete failed: %s", strerror(errno));
+    }
 }
 
-/* Asserts on the wire frame (in-band bytes + auxdata tag).  rxlen is the
- * in-band length seen by the AF_PACKET tap, wire_len the reconstructed one. */
-static void assert_frame(const unsigned char *wire, size_t wire_len, size_t rxlen,
-                         const struct rx_meta *m, const unsigned char *in,
-                         size_t len, __u8 ctx_prio)
+/* Programs rs_qinq_config_map / rs_qinq_tpid_map / rs_qinq_xlate_map for
+ * out0 according to the vector. */
+static void configure_maps(const struct qinq_maps *m, const struct e2e_vec *v)
 {
-    unsigned char exp[2048];
-    __u16 s_tci = (__u16)rd_be16(wire + 14);
-    __u16 c_tci = (__u16)rd_be16(wire + 18);
+    struct rs_qinq_config qcfg = {
+        .s_vlan = (__u16)vec_s_vlan(v),
+        .c_vlan_start = v->c_lo ? v->c_lo : T_C_RANGE_LO,
+        .c_vlan_end = v->c_hi ? v->c_hi : T_C_RANGE_HI,
+        .pad = 0,
+    };
+    struct rs_qinq_tpid_cfg tcfg = { .outer_tpid = v->egress_tpid, .reserved = 0 };
+    const struct xlate_spec *x;
+    char xdesc[128], qdesc[64], tdesc[32];
+    size_t used = 0;
 
-    check(m->has_vlan_tag, "outer tag delivered via PACKET_AUXDATA (kernel untags 802.1ad before the tap)",
-          "tp_vlan_tpid=0x%04X tp_vlan_tci=0x%04X", m->vlan_tpid, m->vlan_tci);
-    check(m->vlan_tpid == TPID_8021AD && m->vlan_tci == s_tci,
-          "auxdata tag matches reconstructed outer tag", "tpid=0x%04X tci=0x%04X",
+    if (v->no_qcfg) {
+        if (bpf_map_delete_elem(m->qinq_fd, &g_out0_idx) && errno != ENOENT)
+            DIE_ENV("rs_qinq_config_map delete failed: %s", strerror(errno));
+    } else if (bpf_map_update_elem(m->qinq_fd, &g_out0_idx, &qcfg, BPF_ANY)) {
+        DIE_ENV("rs_qinq_config_map update failed: %s", strerror(errno));
+    }
+
+    if (v->egress_tpid || v->tpid_zero_entry) {
+        if (bpf_map_update_elem(m->tpid_fd, &g_out0_idx, &tcfg, BPF_ANY))
+            DIE_ENV("rs_qinq_tpid_map update failed: %s", strerror(errno));
+    } else if (bpf_map_delete_elem(m->tpid_fd, &g_out0_idx) && errno != ENOENT) {
+        DIE_ENV("rs_qinq_tpid_map delete failed: %s", strerror(errno));
+    }
+
+    clear_xlate_map(m->xlate_fd);
+    for (x = v->xlates; x->from; x++) {
+        struct rs_qinq_xlate_key key = {
+            .ifindex = x->port == XL_OTHER ? g_in1_idx : g_out0_idx,
+            .vid = x->from,
+            .dir = x->dir,
+            .kind = RS_QINQ_XLATE_C,
+        };
+        struct rs_qinq_xlate_val val = { .new_vid = x->to, .reserved = 0 };
+
+        if (bpf_map_update_elem(m->xlate_fd, &key, &val, BPF_ANY))
+            DIE_ENV("rs_qinq_xlate_map update failed: %s", strerror(errno));
+        used += (size_t)snprintf(xdesc + used, sizeof(xdesc) - used, "%s%u->%u/%s@%s",
+                                 used ? ", " : "", x->from, x->to,
+                                 x->dir == RS_QINQ_XLATE_EGRESS ? "egress" : "ingress",
+                                 x->port == XL_OTHER ? "in1" : "out0");
+    }
+    if (!used)
+        snprintf(xdesc, sizeof(xdesc), "none");
+
+    info("maps[out0]: qcfg=%s, tpid=%s, xlate=%s",
+         v->no_qcfg ? "none" :
+         (snprintf(qdesc, sizeof(qdesc), "{s_vlan=%u, c_vlan=%u..%u}", qcfg.s_vlan,
+                   qcfg.c_vlan_start, qcfg.c_vlan_end), qdesc),
+         v->tpid_zero_entry ? "entry 0x0000 (default)" :
+         v->egress_tpid ? (snprintf(tdesc, sizeof(tdesc), "entry 0x%04X", v->egress_tpid), tdesc) :
+                          "no entry (default 0x88A8)",
+         xdesc);
+}
+
+/* rs_ctx as the dispatcher would have left it for the injected frame. */
+static void fill_ctx_from_vec(struct rs_ctx *c, const struct e2e_vec *v, size_t l3_off)
+{
+    unsigned ntags = (v->in_outer.tpid ? 1 : 0) + (v->in_inner.tpid ? 1 : 0);
+
+    memset(c, 0, sizeof(*c));
+    c->ifindex = g_in1_idx;
+    c->parsed = 1;
+    c->layers.eth_proto = htons(0x0800);
+    c->layers.ip_proto = 6;
+    c->layers.vlan_depth = (__u8)ntags;
+    if (v->in_outer.tpid)
+        c->layers.vlan_ids[0] = (__u16)(v->in_outer.tci & 0x0fff);
+    if (v->in_inner.tpid)
+        c->layers.vlan_ids[v->in_outer.tpid ? 1 : 0] = (__u16)(v->in_inner.tci & 0x0fff);
+    c->layers.l3_offset = (__u16)l3_off;
+    c->layers.l4_offset = (__u16)(l3_off + 20);
+    c->layers.payload_offset = (__u16)(l3_off + 40);
+    c->layers.payload_len = T_PAYLOAD_LEN;
+    c->ingress_vlan = (__u16)vec_c_vlan(v);
+    c->egress_vlan = 0;
+    c->prio = v->ctx_prio;
+    c->egress_ifindex = g_out0_idx;
+}
+
+/* Field-by-field assertions on the reconstructed wire frame. */
+static void assert_wire_frame(const struct e2e_vec *v, const unsigned char *wire, size_t wire_len,
+                              size_t rxlen, const struct rx_meta *m,
+                              const unsigned char *in, size_t in_l3_off,
+                              const unsigned char *exp, size_t exp_len)
+{
+    unsigned s_tci = rd_be16(wire + 14);
+    unsigned c_tci = rd_be16(wire + 18);
+    const char *outer_src = v->passthrough ? "wire outer tag, pass-through" :
+                            v->in_outer.tpid ? "rs_ctx->prio" : "rs_ctx->prio (no wire outer tag)";
+    const char *outer_dei_src = v->passthrough ? "wire outer tag, pass-through" :
+                                v->in_outer.tpid ? "wire outer tag before the pop" :
+                                                   "0 (no wire outer tag)";
+    const char *inner_src = v->passthrough ? "wire inner tag, pass-through" :
+                            v->in_inner.tpid ? "wire inner tag before the pop" :
+                                               "rs_ctx->prio / DEI 0 (no wire inner tag)";
+
+    /* Capture form (see the file header): a 0x88A8 outer tag is lifted into
+     * PACKET_AUXDATA; on this kernel a 0x9100/0x9200 outer tag stays in-band
+     * and the tap sees the whole wire frame.  Either way the reconstruction
+     * below yields the wire frame, so only the content assertions matter. */
+    if (v->exp_outer.tpid == TPID_8021AD) {
+        check(m->has_vlan_tag,
+              "0x88A8 outer tag delivered via PACKET_AUXDATA (kernel untags it before the tap)",
+              "tp_vlan_tpid=0x%04X tp_vlan_tci=0x%04X", m->vlan_tpid, m->vlan_tci);
+    } else if (m->has_vlan_tag) {
+        info("capture form: kernel lifted the 0x%04X outer tag into auxdata", v->exp_outer.tpid);
+    } else {
+        info("capture form: kernel leaves the 0x%04X outer tag in-band (tap sees the whole wire frame)",
+             v->exp_outer.tpid);
+    }
+    check(!m->has_vlan_tag || (m->vlan_tpid == v->exp_outer.tpid && m->vlan_tci == s_tci),
+          "auxdata tag (when present) == reconstructed outer tag", "tpid=0x%04X tci=0x%04X",
           m->vlan_tpid, m->vlan_tci);
-    check(rxlen + 4 == len, "in-band length == injected length - 4 (one tag lifted to auxdata)",
-          "rx=%zu expected=%zu", rxlen, len);
+    check(rxlen + (m->has_vlan_tag ? 4 : 0) == wire_len,
+          "in-band length + lifted tag == wire length", "rx=%zu wire=%zu lifted=%d",
+          rxlen, wire_len, m->has_vlan_tag ? 4 : 0);
 
     check(memcmp(wire, T_DST, 6) == 0 && memcmp(wire + 6, T_SRC, 6) == 0,
           "dst/src MAC preserved", "dst=%02x:%02x:%02x:%02x:%02x:%02x",
           wire[0], wire[1], wire[2], wire[3], wire[4], wire[5]);
 
-    check(rd_be16(wire + 12) == TPID_8021AD, "outer TPID == 0x88A8", "outer=0x%04X", rd_be16(wire + 12));
-    check((s_tci & 0x0fff) == T_S_VLAN_OUT, "outer VID == 300 (S-VLAN replaced by egress cfg)",
-          "VID=%u", s_tci & 0x0fff);
-    check(((s_tci >> 13) & 7) == ctx_prio, "outer PCP == rs_ctx->prio", "PCP=%u expected=%u",
-          (s_tci >> 13) & 7, ctx_prio);
-    check(((s_tci >> 12) & 1) == 0, "outer DEI == 0", "DEI=%u", (s_tci >> 12) & 1);
-    check(rd_be16(wire + 16) == TPID_8021Q, "outer encapsulated proto == 0x8100", "proto=0x%04X",
-          rd_be16(wire + 16));
+    check(rd_be16(wire + 12) == v->exp_outer.tpid, "outer TPID", "tpid=0x%04X expected=0x%04X",
+          rd_be16(wire + 12), v->exp_outer.tpid);
+    check((s_tci & 0x0fff) == (v->exp_outer.tci & 0x0fff), "outer VID", "VID=%u expected=%u",
+          s_tci & 0x0fff, v->exp_outer.tci & 0x0fff);
+    check(((s_tci >> 13) & 7) == ((v->exp_outer.tci >> 13) & 7), "outer PCP", "PCP=%u expected=%u (%s)",
+          (s_tci >> 13) & 7, (v->exp_outer.tci >> 13) & 7, outer_src);
+    check(((s_tci >> 12) & 1) == ((v->exp_outer.tci >> 12) & 1), "outer DEI", "DEI=%u expected=%u (%s)",
+          (s_tci >> 12) & 1, (v->exp_outer.tci >> 12) & 1, outer_dei_src);
+    check(rd_be16(wire + 16) == v->exp_inner.tpid, "outer encapsulated proto == inner TPID",
+          "proto=0x%04X expected=0x%04X", rd_be16(wire + 16), v->exp_inner.tpid);
 
-    check((c_tci & 0x0fff) == T_C_VLAN, "inner VID == 50 (C-VLAN preserved)", "VID=%u",
-          c_tci & 0x0fff);
-    check(((c_tci >> 13) & 7) == ctx_prio, "inner PCP == rs_ctx->prio", "PCP=%u expected=%u",
-          (c_tci >> 13) & 7, ctx_prio);
-    check(((c_tci >> 12) & 1) == 0, "inner DEI == 0", "DEI=%u", (c_tci >> 12) & 1);
+    check((c_tci & 0x0fff) == (v->exp_inner.tci & 0x0fff), "inner VID", "VID=%u expected=%u",
+          c_tci & 0x0fff, v->exp_inner.tci & 0x0fff);
+    check(((c_tci >> 13) & 7) == ((v->exp_inner.tci >> 13) & 7), "inner PCP", "PCP=%u expected=%u (%s)",
+          (c_tci >> 13) & 7, (v->exp_inner.tci >> 13) & 7, inner_src);
+    check(((c_tci >> 12) & 1) == ((v->exp_inner.tci >> 12) & 1), "inner DEI", "DEI=%u expected=%u (%s)",
+          (c_tci >> 12) & 1, (v->exp_inner.tci >> 12) & 1, inner_src);
     check(rd_be16(wire + 20) == 0x0800, "inner encapsulated proto == 0x0800", "proto=0x%04X",
           rd_be16(wire + 20));
-
-    check(wire_len >= (size_t)(T_L3_OFFSET + T_PAYLOAD_LEN) &&
-              memcmp(wire + T_L3_OFFSET, in + T_L3_OFFSET, wire_len - T_L3_OFFSET) == 0,
+    check(wire_len >= 22 + 20 + 20 && memcmp(wire + 22, in + in_l3_off, wire_len - 22) == 0,
           "IPv4/TCP/payload byte-identical to the injected frame",
-          "compared %zu bytes from offset %d", wire_len - T_L3_OFFSET, T_L3_OFFSET);
+          "compared %zu bytes from offset %d", wire_len - 22, 22);
 
-    build_expected_frame(exp, in, len, ctx_prio);
-    check(wire_len == len && memcmp(wire, exp, len) == 0,
-          "whole wire frame matches expected vector", "expected outer TCI=0x%04X inner TCI=0x%04X",
-          (unsigned)((ctx_prio & 7) << 13) | T_S_VLAN_OUT,
-          (unsigned)((ctx_prio & 7) << 13) | T_C_VLAN);
+    check(wire_len == exp_len && memcmp(wire, exp, exp_len) == 0,
+          "whole wire frame matches the expected vector",
+          "expected outer 0x%04X tci=0x%04X inner 0x%04X tci=0x%04X len=%zu got len=%zu",
+          v->exp_outer.tpid, v->exp_outer.tci, v->exp_inner.tpid, v->exp_inner.tci,
+          exp_len, wire_len);
 }
 
-static void run_case(const struct qinq_maps *m, const unsigned char *in, size_t len,
-                     const char *title, __u8 ctx_prio, int expect_frame)
+/* rs_ctx bookkeeping after a rewrite: depth 2, the emitted VIDs, and l3/l4
+ * shifted by the number of tags the frame grew. */
+static void assert_ctx_after(const struct qinq_maps *m, const struct e2e_vec *v,
+                             const struct rs_ctx *tmpl)
 {
-    unsigned char rx[2048];
-    unsigned char wire[2048];
+    struct rs_ctx c;
+    unsigned exp_delta = (2 - (unsigned)tmpl->layers.vlan_depth) * 4;
+
+    if (lookup_modified_ctx(m->ctx_fd, m->ctx_value_size, tmpl, &c) != 0) {
+        check(0, "per-CPU rs_ctx slot the program ran on is found", "no slot differs from the template");
+        return;
+    }
+    check(1, "per-CPU rs_ctx slot the program ran on is found", "cpu slot differs from the template");
+
+    check(c.layers.vlan_depth == 2 && c.layers.vlan_ids[0] == vec_s_vlan(v) &&
+              c.layers.vlan_ids[1] == (v->exp_inner.tci & 0x0fff),
+          "rs_ctx layers record the emitted tags", "depth=%u ids=%u/%u expected depth=2 ids=%u/%u",
+          c.layers.vlan_depth, c.layers.vlan_ids[0], c.layers.vlan_ids[1],
+          vec_s_vlan(v), v->exp_inner.tci & 0x0fff);
+    check(c.layers.l3_offset == tmpl->layers.l3_offset + exp_delta &&
+              c.layers.l4_offset == tmpl->layers.l4_offset + exp_delta,
+          "rs_ctx l3/l4 offsets shift with the tag count",
+          "l3=%u l4=%u expected l3=%u l4=%u",
+          c.layers.l3_offset, c.layers.l4_offset,
+          tmpl->layers.l3_offset + exp_delta, tmpl->layers.l4_offset + exp_delta);
+    check(c.prio == tmpl->prio && c.egress_ifindex == g_out0_idx &&
+              c.ingress_vlan == tmpl->ingress_vlan && c.egress_vlan == 0,
+          "rs_ctx prio / egress port / internal C-VLAN left as set",
+          "prio=%u egress_ifindex=%u ingress_vlan=%u",
+          c.prio, c.egress_ifindex, c.ingress_vlan);
+}
+
+static void run_vector(const struct qinq_maps *m, const struct e2e_vec *v)
+{
+    unsigned char frame[2048], exp[2048];
+    unsigned char rx[2048], wire[2048];
     struct rx_meta meta;
     struct rs_ctx tmpl;
-    size_t wire_len = 0;
+    struct rs_port_config port;
+    size_t flen, l3_off = 0, exp_len = 0, wire_len = 0;
     int ignored = 0, got, extra_ignored = 0;
+    int pass_before = g_pass, fail_before = g_fail;
 
-    printf("\n=== %s ===\n", title);
+    printf("\n=== %s ===\n", v->title);
+    info("checks: %s", v->why);
 
-    fill_ctx(&tmpl, ctx_prio);
+    memset(&port, 0, sizeof(port));
+    port.ifindex = g_out0_idx;
+    port.enabled = 1;
+    port.mgmt_type = 1;
+    port.vlan_mode = v->port_mode ? v->port_mode : RS_VLAN_MODE_QINQ;
+    if (bpf_map_update_elem(m->port_fd, &g_out0_idx, &port, BPF_ANY))
+        DIE_ENV("rs_port_config_map update failed: %s", strerror(errno));
+    configure_maps(m, v);
+
+    flen = build_frame(frame, sizeof(frame), v->in_outer, v->in_inner, &l3_off);
+    if (v->expect == EXPECT_FRAME)
+        exp_len = build_expected_frame(exp, frame, flen, l3_off, v->exp_outer, v->exp_inner);
+    fill_ctx_from_vec(&tmpl, v, l3_off);
     if (populate_ctx_all_cpus(m->ctx_fd, m->ctx_value_size, &tmpl))
         DIE_ENV("rs_ctx_map update failed: %s", strerror(errno));
 
     drain(g_rx_fd);
-    if (send_frame(g_tx_fd, in, len))
+    if (send_frame(g_tx_fd, frame, flen))
         DIE_ENV("AF_PACKET send on in0 failed: %s", strerror(errno));
-    info("injected %zu bytes on in0: outer 0x%04X VID=%u PCP=%u, inner 0x%04X VID=%u PCP=%u, payload %zu bytes",
-         len, rd_be16(in + 12), rd_be16(in + 14) & 0x0fff, (rd_be16(in + 14) >> 13) & 7,
-         rd_be16(in + 16), rd_be16(in + 18) & 0x0fff, (rd_be16(in + 18) >> 13) & 7,
-         (size_t)T_PAYLOAD_LEN);
+    info("injected %zu bytes on in0 (tags below), payload %zu bytes; rs_ctx->prio=%u "
+         "ingress_vlan=%u depth=%u",
+         flen, (size_t)T_PAYLOAD_LEN, v->ctx_prio, tmpl.ingress_vlan, tmpl.layers.vlan_depth);
+    if (v->in_outer.tpid)
+        info("  injected outer: tpid=0x%04X VID=%u PCP=%u DEI=%u", v->in_outer.tpid,
+             v->in_outer.tci & 0x0fff, (v->in_outer.tci >> 13) & 7, (v->in_outer.tci >> 12) & 1);
+    else
+        info("  injected outer: (none)");
+    if (v->in_inner.tpid)
+        info("  injected inner: tpid=0x%04X VID=%u PCP=%u DEI=%u", v->in_inner.tpid,
+             v->in_inner.tci & 0x0fff, (v->in_inner.tci >> 13) & 7, (v->in_inner.tci >> 12) & 1);
+    else
+        info("  injected inner: (none)");
 
-    got = wait_frame(g_rx_fd, expect_frame ? POS_TIMEOUT_MS : NEG_TIMEOUT_MS,
+    got = wait_frame(g_rx_fd, v->expect == EXPECT_FRAME ? POS_TIMEOUT_MS : NEG_TIMEOUT_MS,
                      rx, sizeof(rx), &meta, &ignored);
     if (got < 0)
         DIE_ENV("capture on out1 failed: %s", strerror(errno));
 
-    if (!expect_frame) {
-        check(got == 0, "no frame on out1 (C-VLAN 50 outside c_vlan range 60..99 -> XDP_DROP)",
-              "waited %d ms, matching frames=%d, other frames ignored=%d",
-              NEG_TIMEOUT_MS, got, ignored);
+    if (v->expect == EXPECT_DROP) {
+        check(got == 0, "no frame on out1 (XDP_DROP)", "waited %d ms, matching frames=%d, %s; other frames ignored=%d",
+              NEG_TIMEOUT_MS, got, v->why, ignored);
         if (got == 1) {
             info("unexpected frame (%zd bytes):", meta.len);
             hexdump(rx, (size_t)(meta.len > 0 ? meta.len : 0));
         }
-        return;
+    } else {
+        check(got == 1, "frame received on out1", "received=%d within %d ms, other frames ignored=%d",
+              got, POS_TIMEOUT_MS, ignored);
+        if (got == 1) {
+            check(meta.from.sll_ifindex == (int)g_out1_idx, "frame arrived on out1",
+                  "sll_ifindex=%d pkttype=%d", meta.from.sll_ifindex, meta.from.sll_pkttype);
+            info("AF_PACKET tap saw %zd in-band bytes (outer tag via auxdata: present=%d tpid=0x%04X tci=0x%04X)",
+                 meta.len, meta.has_vlan_tag, meta.vlan_tpid, meta.vlan_tci);
+            if (meta.len >= 14) {
+                wire_len = reconstruct_wire_frame(wire, rx, (size_t)meta.len, &meta);
+                hexdump(wire, wire_len);
+                assert_wire_frame(v, wire, wire_len, (size_t)meta.len, &meta, frame, l3_off,
+                                  exp, exp_len);
+                if (!v->passthrough)
+                    assert_ctx_after(m, v, &tmpl);
+            } else {
+                check(0, "captured frame is long enough to inspect", "len=%zd", meta.len);
+            }
+            got = wait_frame(g_rx_fd, DUP_TIMEOUT_MS, rx, sizeof(rx), &meta, &extra_ignored);
+            check(got == 0, "no duplicate frame on out1", "extra matching frames within %d ms=%d",
+                  DUP_TIMEOUT_MS, got);
+        }
     }
 
-    check(got == 1, "frame received on out1", "received=%d within %d ms, other frames ignored=%d",
-          got, POS_TIMEOUT_MS, ignored);
-    if (got != 1)
-        return;
-
-    check(meta.from.sll_ifindex == (int)g_out1_idx, "frame arrived on out1",
-          "sll_ifindex=%d pkttype=%d", meta.from.sll_ifindex, meta.from.sll_pkttype);
-    info("AF_PACKET tap saw %zd in-band bytes (outer tag reported via auxdata: tpid=0x%04X tci=0x%04X):",
-         meta.len, meta.vlan_tpid, meta.vlan_tci);
-    hexdump(rx, (size_t)(meta.len > 0 ? meta.len : 0));
-    info("wire frame as transmitted by out0 (%zu bytes):", meta.len > 0 && meta.has_vlan_tag ? (size_t)meta.len + 4 : (size_t)(meta.len > 0 ? meta.len : 0));
-
-    if (meta.len >= 14) {
-        wire_len = reconstruct_wire_frame(wire, rx, (size_t)meta.len, &meta);
-        hexdump(wire, wire_len);
-        check(wire_len == len, "L2 length unchanged (pop 2 + push 2)", "wire=%zu expected=%zu",
-              wire_len, len);
-        assert_frame(wire, wire_len, (size_t)meta.len, &meta, in, len, ctx_prio);
+    g_vec_total++;
+    if (g_fail != fail_before) {
+        g_vec_failed++;
+        printf("[VEC-FAIL] %s (%d assertions failed)\n", v->title, g_fail - fail_before);
+    } else {
+        printf("[VEC-PASS] %s (%d assertions)\n", v->title, g_pass - pass_before);
     }
-
-    got = wait_frame(g_rx_fd, DUP_TIMEOUT_MS, rx, sizeof(rx), &meta, &extra_ignored);
-    check(got == 0, "no duplicate frame on out1", "extra matching frames within %d ms=%d",
-          DUP_TIMEOUT_MS, got);
 }
 
 int main(int argc, char **argv)
 {
     const char *egress_obj_path, *shim_obj_path;
     struct bpf_program *egress_prog, *redirect_prog, *pass_prog;
-    struct bpf_map *ctx_map, *port_map, *qinq_map, *devmap;
+    struct bpf_map *ctx_map, *port_map, *qinq_map, *devmap, *tpid_map, *xlate_map;
     struct qinq_maps maps;
     struct bpf_devmap_val dval;
-    struct rs_port_config port;
-    unsigned char frame[2048];
-    size_t flen;
-    struct sigaction sa;
     __u32 key = 0, prog_id = 0;
+    size_t i, nvecs, n_frames, n_drops;
+    struct sigaction sa;
     int ncpus;
 
     if (argc < 3) {
@@ -853,22 +1395,39 @@ int main(int argc, char **argv)
     maps.ctx_value_size = bpf_map__value_size(ctx_map);
     if (bpf_map__type(ctx_map) != BPF_MAP_TYPE_PERCPU_ARRAY)
         DIE_ENV("rs_ctx_map is not a PERCPU_ARRAY");
-    ncpus = libbpf_num_possible_cpus();
-    info("egress_qinq_xdp fd=%d; rs_ctx_map=%d (value_size=%u, %d CPUs), port_map=%d, qinq_map=%d",
-         bpf_program__fd(egress_prog), maps.ctx_fd, maps.ctx_value_size, ncpus,
-         maps.port_fd, maps.qinq_fd);
 
-    memset(&port, 0, sizeof(port));
-    port.ifindex = g_out0_idx;
-    port.enabled = 1;
-    port.mgmt_type = 1;
-    port.vlan_mode = RS_VLAN_MODE_QINQ;
-    if (bpf_map_update_elem(maps.port_fd, &g_out0_idx, &port, BPF_ANY))
-        DIE_ENV("rs_port_config_map update failed: %s", strerror(errno));
-    set_qinq_cfg(&maps, T_S_VLAN_OUT, T_C_RANGE_LO, T_C_RANGE_HI);
-    info("rs_port_config_map[%u] = {enabled=1, vlan_mode=QINQ}; rs_qinq_config_map[%u] = "
-         "{s_vlan=%u, c_vlan=%u..%u}",
-         g_out0_idx, g_out0_idx, T_S_VLAN_OUT, T_C_RANGE_LO, T_C_RANGE_HI);
+    /* G3 maps: a missing or reshaped map is a regression, not a blocked
+     * environment, so it counts as a failed assertion. */
+    tpid_map = bpf_object__find_map_by_name(g_egress_obj, "rs_qinq_tpid_map");
+    xlate_map = bpf_object__find_map_by_name(g_egress_obj, "rs_qinq_xlate_map");
+    check(tpid_map != NULL, "egress_qinq.bpf.o declares rs_qinq_tpid_map", "");
+    check(xlate_map != NULL, "egress_qinq.bpf.o declares rs_qinq_xlate_map", "");
+    if (tpid_map)
+        check(bpf_map__type(tpid_map) == BPF_MAP_TYPE_HASH &&
+                  bpf_map__key_size(tpid_map) == sizeof(__u32) &&
+                  bpf_map__value_size(tpid_map) == sizeof(struct rs_qinq_tpid_cfg),
+              "rs_qinq_tpid_map shape matches the UAPI", "type=%d key=%u value=%u",
+              (int)bpf_map__type(tpid_map), bpf_map__key_size(tpid_map), bpf_map__value_size(tpid_map));
+    if (xlate_map)
+        check(bpf_map__type(xlate_map) == BPF_MAP_TYPE_HASH &&
+                  bpf_map__key_size(xlate_map) == sizeof(struct rs_qinq_xlate_key) &&
+                  bpf_map__value_size(xlate_map) == sizeof(struct rs_qinq_xlate_val),
+              "rs_qinq_xlate_map shape matches the UAPI", "type=%d key=%u value=%u",
+              (int)bpf_map__type(xlate_map), bpf_map__key_size(xlate_map), bpf_map__value_size(xlate_map));
+    if (!tpid_map || !xlate_map) {
+        printf("\n=========================================\n");
+        printf("egress_qinq devmap redirect data-plane test: %d passed, %d failed\n", g_pass, g_fail);
+        printf("=========================================\n");
+        return 1;
+    }
+    maps.tpid_fd = bpf_map__fd(tpid_map);
+    maps.xlate_fd = bpf_map__fd(xlate_map);
+
+    ncpus = libbpf_num_possible_cpus();
+    info("egress_qinq_xdp fd=%d; rs_ctx_map=%d (value_size=%u, %d CPUs), port_map=%d, qinq_map=%d, "
+         "tpid_map=%d, xlate_map=%d",
+         bpf_program__fd(egress_prog), maps.ctx_fd, maps.ctx_value_size, ncpus,
+         maps.port_fd, maps.qinq_fd, maps.tpid_fd, maps.xlate_fd);
 
     memset(&dval, 0, sizeof(dval));
     dval.ifindex = g_out0_idx;
@@ -900,23 +1459,22 @@ int main(int argc, char **argv)
     if (setsockopt(g_rx_fd, SOL_PACKET, PACKET_AUXDATA, &(int){1}, sizeof(int)))
         DIE_ENV("setsockopt(PACKET_AUXDATA) on out1 capture socket failed: %s", strerror(errno));
 
-    flen = build_injected_frame(frame, sizeof(frame));
-    info("test frame: %zu bytes, S-VLAN %u -> expected %u, C-VLAN %u, ctx->prio=%u",
-         flen, T_S_VLAN_IN, T_S_VLAN_OUT, T_C_VLAN, T_PRIO);
+    validate_vectors();
+    nvecs = sizeof(g_vecs) / sizeof(g_vecs[0]);
+    n_frames = n_drops = 0;
+    for (i = 0; i < nvecs; i++) {
+        n_frames += g_vecs[i].expect == EXPECT_FRAME;
+        n_drops += g_vecs[i].expect == EXPECT_DROP;
+    }
+    info("%zu vectors (%zu expecting a frame, %zu expecting a drop)", nvecs, n_frames, n_drops);
 
-    run_case(&maps, frame, flen, "case 1: positive - S-VLAN 200 rewritten to 300, C-VLAN 50 kept",
-             T_PRIO, 1);
-    set_qinq_cfg(&maps, T_S_VLAN_OUT, T_C_NEG_LO, T_C_NEG_HI);
-    info("rs_qinq_config_map[%u] = {s_vlan=%u, c_vlan=%u..%u}",
-         g_out0_idx, T_S_VLAN_OUT, T_C_NEG_LO, T_C_NEG_HI);
-    run_case(&maps, frame, flen, "case 2: negative - C-VLAN 50 outside c_vlan range 60..99",
-             T_PRIO, 0);
-    set_qinq_cfg(&maps, T_S_VLAN_OUT, T_C_RANGE_LO, T_C_RANGE_HI);
-    run_case(&maps, frame, flen, "case 3: positive again, ctx->prio=5 (PCP must follow rs_ctx)",
-             T_PRIO_ALT, 1);
+    for (i = 0; i < nvecs; i++)
+        run_vector(&maps, &g_vecs[i]);
 
     printf("\n=========================================\n");
-    printf("egress_qinq devmap redirect data-plane test: %d passed, %d failed\n", g_pass, g_fail);
+    printf("egress_qinq devmap redirect data-plane test: %d passed, %d failed "
+           "(%d/%d vectors clean)\n",
+           g_pass, g_fail, g_vec_total - g_vec_failed, g_vec_total);
     printf("=========================================\n");
     return g_fail ? 1 : 0;
 }
