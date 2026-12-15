@@ -1,4 +1,4 @@
-# Reconfigurable Architecture / 可重构架构
+# Reconfigurable Architecture / 可重构架构 (Superseded by docs/spec/en/01; see note at end)
 
 > **rSwitch** — A software-defined, reconfigurable network device platform built on XDP/eBPF.
 >
@@ -10,7 +10,7 @@
 
 1. [What is Reconfigurability? / 什么是可重构性？](#1-what-is-reconfigurability--什么是可重构性)
 2. [The Problem with Traditional Switches / 传统交换机的问题](#2-the-problem-with-traditional-switches--传统交换机的问题)
-3. [How rSwitch Solves It / rSwitch如何解决](#3-how-rswitch-solves-it--rswitch-如何解决)
+3. [How rSwitch Solves It / rSwitch如何解决](#3-how-rswitch-solves-it--rswitch如何解决)
 4. [Core Design Principles / 核心设计原则](#4-core-design-principles--核心设计原则)
 5. [Architecture Overview / 架构概览](#5-architecture-overview--架构概览)
 6. [Profile-Driven Configuration / 配置文件驱动](#6-profile-driven-configuration--配置文件驱动)
@@ -440,3 +440,8 @@ modules: [tunnel, route, nat, qos_classify, egress_qos, sflow]
 ---
 
 *Last updated / 最后更新: 2026-03-17*
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [01 EN](../spec/en/01-OVERALL-ARCHITECTURE.md) · [01 中文](../spec/zh-CN/01-OVERALL-ARCHITECTURE.md) · [02 EN](../spec/en/02-DATA-PLANE-XDP-PIPELINE.md) · [02 中文](../spec/zh-CN/02-DATA-PLANE-XDP-PIPELINE.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

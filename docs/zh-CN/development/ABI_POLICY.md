@@ -191,7 +191,7 @@ pkg-config --modversion rswitch
 
 如果Loader以 "ABI major mismatch" 拒绝您的模块：
 1. 针对当前的SDK头文件重新编译（运行 `sudo make install-sdk` 进行更新）
-2. 查看 [ABI版本历史](#6-abi-version-history) 了解破坏性变更
+2. 查看 [ABI版本历史](#6-abi版本历史) 了解破坏性变更
 3. 如果任何API被移除或更改，请更新您的代码
 
 ---

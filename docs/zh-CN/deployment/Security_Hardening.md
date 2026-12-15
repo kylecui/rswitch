@@ -4,7 +4,7 @@
 
 ### 安全审计状态
 
-[安全审计](../../SECURITY_AUDIT.md) 中的全部20个发现已修复，包括：
+[安全审计](../../../SECURITY_AUDIT.md) 中的全部20个发现已修复，包括：
 
 - **C-1**: 通过 `system()`/`popen()` 的命令注入 → 替换为 `fork()`+`execvp()`
 - **C-2**: 明文凭据 → SHA-256散列密码 + `constant_time_compare()`
@@ -141,6 +141,6 @@ sudo journalctl -u 'rswitch*' --since "24 hours ago" > /tmp/incident-logs.txt
 
 ## 另请参阅
 
-- [安全审计](../../SECURITY_AUDIT.md) — 完整审计发现和修复
+- [安全审计](../../../SECURITY_AUDIT.md) — 完整审计发现和修复
 - [管理门户](Management_Portal.md) — 门户架构和API
 - [运维指南](../operations/Operations_Guide.md) — 日常运维

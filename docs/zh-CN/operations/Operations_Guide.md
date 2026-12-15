@@ -234,7 +234,7 @@ sudo systemctl start rswitch
 
 ## 另请参阅
 
-- [Systemd集成](../deployment/Systemd_Integration.md) — 服务配置
+- [Systemd集成](../../deployment/Systemd_Integration.md) — 服务配置
 - [故障排除](../usage/Troubleshooting.md) — 诊断流程
 - [性能调优](Performance_Tuning.md) — 优化指南
-- [监控设置](../../monitoring/README.md) — Prometheus和Grafana
+- [监控设置](../../../monitoring/README.md) — Prometheus和Grafana

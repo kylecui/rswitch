@@ -1,4 +1,4 @@
-# rSwitch Module Development Specification
+# rSwitch Module Development Specification (Superseded by docs/spec/en/03; see note at end)
 
 **Version**: 2.0  
 **Status**: Normative  
@@ -701,3 +701,8 @@ int my_egress_main(struct xdp_md *xdp_ctx)
 ---
 
 *This specification supersedes the conventions described in `SDK_Quick_Start.md`. When in conflict, this document takes precedence.*
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [03 EN](../../docs/spec/en/03-ABI-AND-MODULE-INTERFACE.md) · [03 中文](../../docs/spec/zh-CN/03-ABI-AND-MODULE-INTERFACE.md) · [05 EN](../../docs/spec/en/05-MODULE-CATALOG-AND-STAGES.md) · [05 中文](../../docs/spec/zh-CN/05-MODULE-CATALOG-AND-STAGES.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../../docs/spec/SUPERSEDED_MAP.md)

@@ -315,7 +315,7 @@ rswitch/
 - 多交换机编排
 - 基于意图的网络 (Intent-based networking) 抽象
 
-详见 [Network_Fabric_Design.md](../../Network_Fabric_Design.md)。
+详见 [Network_Fabric_Design.md](../../archive/Network_Fabric_Design.md)。
 
 ---
 
@@ -324,7 +324,7 @@ rswitch/
 - [Module_Developer_Guide.md](./Module_Developer_Guide.md) — 如何编写BPF module
 - [API_Reference.md](./API_Reference.md) — 完整API参考
 - [CO-RE_Guide.md](./CO-RE_Guide.md) — 跨内核可移植性
-- [Contributing.md](./Contributing.md) — 如何贡献
+- [Contributing.md](./CONTRIBUTING.md) — 如何贡献
 - **技术文档** (详细架构深度解析):
   - [Module_Auto-Discovery_System.md](../../paperwork/Module_Auto-Discovery_System.md)
   - [Tail-Call_Pipeline_Architecture.md](../../paperwork/Tail-Call_Pipeline_Architecture.md)

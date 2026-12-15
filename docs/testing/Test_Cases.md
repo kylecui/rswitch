@@ -1,4 +1,4 @@
-# rSwitch Test Case Suite
+# rSwitch Test Case Suite (Superseded by docs/spec/en/09; see note at end)
 
 Generated: 2026-04-24 | Based on: codebase analysis + documentation review
 
@@ -3240,3 +3240,8 @@ test/
 | Integration Pipeline | 5 | 4 High, 1 Medium |
 | Performance | 3 | 1 High, 2 Medium |
 | **Total** | **217** | **108 High, 102 Medium, 7 Low** |
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [09 EN](../spec/en/09-TESTING-AND-VERIFICATION.md) · [09 中文](../spec/zh-CN/09-TESTING-AND-VERIFICATION.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

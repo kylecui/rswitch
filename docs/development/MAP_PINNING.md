@@ -1,4 +1,4 @@
-# BPF Map Pinning in rSwitch
+# BPF Map Pinning in rSwitch (Superseded by docs/spec/en/04; see note at end)
 
 ## Pin Path Convention
 
@@ -78,3 +78,8 @@ int fd = bpf_obj_get("/sys/fs/bpf/my_project/my_map");
 ## Historical Note
 
 Early development used `/sys/fs/bpf/rswitch/` as a subdirectory for all maps. This was deprecated in favor of the flat `rs_*` prefix for core maps (matching libbpf defaults) while reserving subdirectories for downstream namespace isolation. Any references to `/sys/fs/bpf/rswitch/` in archived documentation are outdated.
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [04 EN](../spec/en/04-CONTROL-PLANE-MAPS-AND-LIFECYCLE.md) · [04 中文](../spec/zh-CN/04-CONTROL-PLANE-MAPS-AND-LIFECYCLE.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

@@ -1,4 +1,4 @@
-# Performance Tuning Guide
+# Performance Tuning Guide (Superseded by docs/spec/en/08; see note at end)
 
 Optimize rSwitch for maximum throughput, minimum latency, or balanced production workloads.
 
@@ -368,3 +368,8 @@ voqd_config:
 - [Operations Guide](Operations_Guide.md) — capacity planning and monitoring
 - [Performance Testing](../development/Performance_Testing.md) — BPF_PROG_TEST_RUN benchmarks
 - [Architecture](../development/Architecture.md) — pipeline architecture
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [08 EN](../spec/en/08-DEPLOYMENT-AND-OPERATIONS.md) · [08 中文](../spec/zh-CN/08-DEPLOYMENT-AND-OPERATIONS.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

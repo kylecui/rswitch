@@ -1,4 +1,4 @@
-# Management Portal User Guide
+# Management Portal User Guide (Superseded by docs/spec/en/07; see note at end)
 
 Step-by-step guide for using the rSwitch web management portal to monitor and configure your switch.
 
@@ -455,3 +455,8 @@ curl -b cookies.txt -X POST http://<mgmt-ip>:8080/api/auth/logout
 - [CLI Reference](CLI_Reference.md) — equivalent CLI commands for all portal operations
 - [Security Hardening](../deployment/Security_Hardening.md) — portal security configuration
 - [Troubleshooting](Troubleshooting.md) — general diagnostic procedures
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [07 EN](../spec/en/07-MANAGEMENT-OBSERVABILITY-TOOLS.md) · [07 中文](../spec/zh-CN/07-MANAGEMENT-OBSERVABILITY-TOOLS.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](../spec/SUPERSEDED_MAP.md)

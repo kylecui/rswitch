@@ -1,4 +1,4 @@
-# rSwitch Documentation Index
+# rSwitch Documentation Index (Superseded by docs/spec/en/05; see note at end)
 
 > **rSwitch** — A high-performance, modular XDP/eBPF network switch platform with CO-RE compatibility.
 >
@@ -30,7 +30,7 @@ Getting started and day-to-day operation guides.
 |----------|------|-------------|
 | [Quick Start](usage/Quick_Start.md) | [快速开始](zh-CN/usage/Quick_Start.md) | Build, run, and verify rSwitch in under 5 minutes |
 | [How To Use](usage/How_To_Use.md) | [使用指南](zh-CN/usage/How_To_Use.md) | Practical usage examples — L2/L3 switching, QoS, firewall, and common workflows |
-| [Scenario Profiles](usage/Scenario_Profiles.md) | | All 18 YAML profiles explained — purpose, module pipeline, and when to use each |
+| [Scenario Profiles](usage/Scenario_Profiles.md) | | All 6 YAML profiles explained — purpose, module pipeline, and when to use each |
 | [CLI Reference](usage/CLI_Reference.md) | [CLI参考](zh-CN/usage/CLI_Reference.md) | Complete reference for `rswitchctl`, `rsvlanctl`, `rsaclctl`, `rsqosctl`, `rsvoqctl` |
 | [Intent Engine](usage/Intent_Engine.md) | | Intent-based networking — translate high-level YAML intents into profiles |
 | [Policy Verification](usage/Policy_Verification.md) | | Policy compliance checking for profiles |
@@ -190,3 +190,8 @@ sdk/docs/
 ---
 
 *Last updated: 2026-03-29*
+
+---
+> **Superseded / 已取代**: This legacy document is retained for historical reference only. / 本历史文档仅作参考，不再作为权威基线。
+> **Authoritative baseline / 权威基线**: [05 EN](spec/en/05-MODULE-CATALOG-AND-STAGES.md) · [05 中文](spec/zh-CN/05-MODULE-CATALOG-AND-STAGES.md) · [06 EN](spec/en/06-CONFIGURATION-AND-PROFILE-SCHEMA.md) · [06 中文](spec/zh-CN/06-CONFIGURATION-AND-PROFILE-SCHEMA.md) · [README](spec/README.md)
+> **Mapping / 映射**: [`docs/spec/SUPERSEDED_MAP.md`](spec/SUPERSEDED_MAP.md)
