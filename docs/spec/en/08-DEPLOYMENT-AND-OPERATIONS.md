@@ -1,6 +1,6 @@
 # 08. Deployment and Operations (`2.2.0`)
 
-> **Authoritative baseline**: `VERSION = 2.2.0` (`607fb40`)
+> **Authoritative baseline**: `VERSION = 2.2.0` (`f25a15d`)
 > **Source scope**: `Makefile`, `scripts/install.sh`, `scripts/uninstall.sh`, `scripts/build.sh`, `scripts/load.sh`, `scripts/unload.sh`, `scripts/hot-reload.sh`, `scripts/rswitch-init.sh`, `scripts/setup_veth_egress.sh`, `scripts/rswitch-mgmtd-start.sh`, `scripts/rswitch_start.sh`, `scripts/verify_pin_paths.sh`, `scripts/setup_nic_queues.sh`, `scripts/rswitch-failsafe.sh`, `etc/systemd/*.service`, `etc/profiles/*.yaml`, `user/loader/rswitch_loader.c`, `user/watchdog/watchdog.c`, `user/mgmt/mgmtd.c`, `user/mgmt/mgmt_iface.c`, `user/voqd/voqd.c`
 >
 > **Single source of truth**: repository source (`file:line`); legacy documents are tracked in `docs/spec/SUPERSEDED_MAP.md`.
@@ -303,7 +303,7 @@ sudo bash scripts/install.sh --fhs -i ens34,ens35 -m eth0
 | Integration suite | Loader, profiles, pipeline, hot reload, VLAN, ACL, route scripts | `make integration-test`; `test/integration/run_all.sh` | Runs seven shell suites and fails if any suite fails |
 | Installer profile tests | Profile chooser and YAML presence | `test/integration/test_install.sh` | Checks five chooser profiles exist and chooser mappings; does not include `l2-qinq` |
 | Deployment smoke | Lab host with test NICs | `rswitch_loader --profile etc/profiles/dumb.yaml --ifaces <if1,if2>`; `bpftool prog list`; `bpftool map show`; `rswitchctl show-pipeline`; `verify_pin_paths.sh` | Loader attaches and prints mode; core pins exist; pipeline and stats readable |
-| Manifest and metadata check | Runtime discovery | `cat /run/rswitch/pipeline_manifest.json`; `bpftool map dump pinned /sys/fs/bpf/rs_meta`; `ip -d link show <iface>` | Manifest lists expected modules and modes; `rs_meta` matches ABI 2.2 capabilities; effective XDP mode matches target |
+| Manifest and metadata check | Runtime discovery | `cat /run/rswitch/pipeline_manifest.json`; `bpftool map dump pinned /sys/fs/bpf/rs_meta`; `ip -d link show <iface>` | Manifest lists expected modules and modes; `rs_meta` matches ABI 2.3 capabilities; effective XDP mode matches target |
 | Performance benchmarks | BPF test-run benchmarks | `make benchmark`; `test/benchmark/run_all.sh` | Legacy `make test-perf` target does not exist in current Makefile |
 
 ## 9. Known Limitations

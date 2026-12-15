@@ -1,6 +1,6 @@
 # rSwitch 技术规范体系（`2.2.0`）
 
-> **权威基线**：`VERSION = 2.2.0` | Git HEAD `607fb40`
+> **权威基线**：`VERSION = 2.2.0` | Git HEAD `f25a15d`
 >
 > **编写原则（Code-First SSOT）**：本目录（`docs/spec/zh-CN/`）是基于仓库源码逐行核对整理的中文权威规范。当历史文档与当前源码树冲突时，以本规范及行内 `file:line` 证据为准；历史文档覆盖关系见 [SUPERSEDED_MAP.md](../SUPERSEDED_MAP.md)。
 >

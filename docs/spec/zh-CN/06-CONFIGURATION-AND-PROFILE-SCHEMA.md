@@ -1,6 +1,6 @@
 # 06. 配置与 Profile Schema（`2.2.0`）
 
-> **权威基线**：`VERSION = 2.2.0`（`607fb40`）
+> **权威基线**：`VERSION = 2.2.0`（`f25a15d`）
 > **主要源码边界**：`user/loader/profile_parser.h`、`user/loader/profile_parser.c`、`user/loader/rswitch_loader.c`、`user/loader/aux_hooks.c`、`etc/profiles/*.yaml`、`etc/profiles/archive/`、`test/unit/test_profile_parser.c`
 >
 > **唯一数据源**：当前仓库源码（`file:line`）；历史文档映射见 `docs/spec/SUPERSEDED_MAP.md`。
@@ -74,7 +74,7 @@ flowchart LR
 | `validate_stage_for_hook` | Loader 调用 | 入向 10-99 或 200-299；出向 100-199 或 400-499 | `user/loader/rswitch_loader.c:522-543` |
 | `evaluate_module_condition` | Loader 调用 | 空条件为真；支持 `debug_mode`/`debug`、`stats_enabled`、`ringbuf_enabled`、`mac_learning`、`vlan_enforcement`；未知条件告警并返回真 | `user/loader/rswitch_loader.c:491-520` |
 | `configure_ports` | Loader Map 写入 | 按 ports、port_defaults 或 settings 回退写入 `rs_port_config_map` 与 `rs_ifindex_to_port_map` | `user/loader/rswitch_loader.c:1681-1878` |
-| `configure_qinq` | Loader Map 写入 | qinq 模块加载后校验 QinQ 端口并写入 config、TPID、翻译 Map | `user/loader/rswitch_loader.c:1982-2113` |
+| `configure_qinq` | Loader Map 写入 | qinq 模块加载后校验 QinQ 端口并写入 config、TPID、untagged 开通与 C/S 翻译 Map；对 2.3 特性要求模块 ABI minor >= 3 | `user/loader/rswitch_loader.c:1906-2190` |
 | `write_module_configs` | Loader Map 写入 | 把模块条目 `config:` 键值对写入 `rs_module_config_map` | `user/loader/rswitch_loader.c:2132-2182` |
 | `initialize_vlan_map` | Loader Map 写入 | 写入显式 `vlans:` 成员位图，或默认 VLAN 1 | `user/loader/rswitch_loader.c:2189-2315` |
 | `apply_module_map_pin_namespace` | Loader 对象 Hook | 把非 `rs_*`、非核心、非内部模块 Map 改 pin 到 `/sys/fs/bpf/<ns>/` | `user/loader/rswitch_loader.c:1269-1321` |
@@ -163,14 +163,19 @@ YAML 中的模块顺序不控制执行顺序；模块按实际生效 stage 排�
 | `c_vlan_range` | string | 未设置 | `"A-B"`，A、B 为 1..4094，A <= B；设置 start/end；非法值设为 -1 | `user/loader/profile_parser.c:834-855` |
 | `outer_tpid` | int/hex | 0（含义 0x88A8） | 接受 0、0x88A8、0x9100、0x9200，十进制或 0x 十六进制；拒绝 0x8100 与其他值 | `user/loader/profile_parser.c:804-820`、`user/loader/profile_parser.c:876-900`、`user/loader/rswitch_loader.c:1934-1936` |
 | `c_vlan_translate_in` | string | 无 | `"from:to,..."`；wire VID 到 internal VID；仅限 ports；VID 1..4094，from != to，同方向 from 不重复 | `user/loader/profile_parser.c:935-1019`、`user/loader/profile_parser.c:1099-1111` |
+| `s_vlan_translate_in` | string | 无 | `"from:to,..."`；wire S-VLAN 到 internal S-VLAN（`s_vlan`）；仅限 ports；kind=S；`to` 必须等于端口 `s_vlan` | `user/loader/profile_parser.c:962-1019`, `user/loader/rswitch_loader.c:1970-1995` |
+| `s_vlan_translate_out` | string | 无 | 相同语法；internal S-VLAN 到 wire S-VLAN；仅限 ports；kind=S；`from` 必须等于端口 `s_vlan` | `user/loader/profile_parser.c:962-1019`, `user/loader/rswitch_loader.c:1970-1995` |
+| `untagged_c_vlan` | int | 0（关闭） | 在 `ports:` 与 `port_defaults:` 接受 0 或 1..4094；非零时必须落在 `c_vlan_start..c_vlan_end`；通过 `rs_qinq_untag_map` 开启 Case U 自动开通 | `user/loader/profile_parser.c:881-903`, `user/loader/rswitch_loader.c:1906-1919` |
+| `untagged_pcp` | int | 0 | 0..7；分配给 untagged（非 priority-tag）帧的内层 C-tag PCP | `user/loader/profile_parser.c:881-903`, `user/loader/rswitch_loader.c:2047-2056` |
+| `untagged_dei` | int | 0 | 0 或 1；分配给 untagged 帧的内层 C-tag DEI | `user/loader/profile_parser.c:881-903`, `user/loader/rswitch_loader.c:2047-2056` |
 | `c_vlan_translate_out` | string | 无 | 相同语法；internal VID 到 wire VID；仅限 ports | `user/loader/profile_parser.c:935-1019`、`user/loader/profile_parser.c:1182-1186` |
 | `allowed_vlans` | int list | 空 | `[...]` 或逗号列表；计数上限 128；条目用 `atoi`，无校验 | `user/loader/profile_parser.c:744-767`、`user/loader/profile_parser.c:1088-1094` |
 | `mac_learning` | bool | 1 | 每端口覆盖 | `user/loader/profile_parser.c:1043`、`user/loader/profile_parser.c:1095-1096` |
 | `default_priority` | int | 0 | `atoi`；QoS 优先级，parser 无范围校验 | `user/loader/profile_parser.c:1097-1098` |
 
-`port_defaults:` 支持与 `ports:` 相同的字段，但 `c_vlan_translate_in` 与 `c_vlan_translate_out` 在 `port_defaults:` 下返回 `-EINVAL`（`user/loader/profile_parser.c:1123-1198`）。`ports:` 与 `port_defaults:` 都接受 `outer_tpid`（`user/loader/profile_parser.c:828-903`）。映射内顺序对同字段覆盖仍有影响：`c_vlan_range` 与显式 `c_vlan_start`/`c_vlan_end` 按文件顺序互相覆盖（`user/loader/profile_parser.c:834-874`）。Parser 不会把 `port_defaults` 复制进显式 `ports:` 条目（`test/unit/test_profile_parser.c:577-602`），并且存在任意 `ports:` 条目时 loader 不会对未列出的 `--ifaces` 接口应用 `port_defaults`（`user/loader/rswitch_loader.c:1693-1766`）。
+`port_defaults:` 支持与 `ports:` 相同的字段，但 `c_vlan_translate_in`、`c_vlan_translate_out`、`s_vlan_translate_in`、`s_vlan_translate_out` 在 `port_defaults:` 下返回 `-EINVAL`（`user/loader/profile_parser.c:1123-1198`）。`ports:` 与 `port_defaults:` 都接受 `outer_tpid`、`untagged_c_vlan`、`untagged_pcp`、`untagged_dei`（`user/loader/profile_parser.c:828-903`）。映射内顺序对同字段覆盖仍有影响：`c_vlan_range` 与显式 `c_vlan_start`/`c_vlan_end` 按文件顺序互相覆盖（`user/loader/profile_parser.c:834-874`）。Parser 不会把 `port_defaults` 复制进显式 `ports:` 条目（`test/unit/test_profile_parser.c:577-602`），并且存在任意 `ports:` 条目时 loader 不会对未列出的 `--ifaces` 接口应用 `port_defaults`（`user/loader/rswitch_loader.c:1693-1766`）。
 
-QinQ 行为：`c_vlan_translate_in` 把收到的（wire）C-VLAN 映射为 `qinq` 使用的内部 C-VLAN；`c_vlan_translate_out` 把内部 C-VLAN 映射为 `egress_qinq` 使用的 wire C-VLAN（`user/loader/profile_parser.h:160-171`、`user/loader/rswitch_loader.c:1948-1970`）。Parser 强制 VID 在 1..4094、`from != to`、每端口每方向 `from` 唯一、每 profile 上限 `RS_MAX_PROFILE_XLATES`（2048），并拒绝超过 1023 字符的翻译键行而不是截断（`user/loader/profile_parser.c:917-921`、`user/loader/profile_parser.c:943-947`、`user/loader/profile_parser.c:989-1011`、`user/loader/profile_parser.c:1046-1048`）。`vlan_mode` 非 `qinq` 的端口携带翻译条目时 loader 告警并忽略（`user/loader/rswitch_loader.c:2000-2004`）。只要存在 QinQ 端口，loader 就要求 `qinq` 模块的 config、TPID 以及有翻译条目时的翻译 Map 已 pin，否则失败（`user/loader/rswitch_loader.c:2020-2051`）。现有 profile 中 `port_defaults:` 下嵌套的 `qos_config:` 会被解析器忽略（`etc/profiles/l3-full.yaml:59-67`、`user/loader/profile_parser.c:1188-1191`）。
+QinQ 行为：`c_vlan_translate_in` 把收到的（wire）C-VLAN 映射为 `qinq` 使用的内部 C-VLAN；`c_vlan_translate_out` 把内部 C-VLAN 映射为 `egress_qinq` 使用的 wire C-VLAN。`s_vlan_translate_in` 把收到的（wire）S-VLAN 映射为规范的内部 `s_vlan`，`s_vlan_translate_out` 把 `s_vlan` 映射为 wire S-VLAN；无条目时保持恒等。`untagged_c_vlan` 使端口进入 Case U 开通（untagged 与 priority-tag VID 0 帧）；配置的 wire C-VLAN 必须落在 `c_vlan_start..c_vlan_end`，先 wire->internal 翻译，再在 internal VID 上做成员检查。Loader 写入 `rs_qinq_config_map`、`rs_qinq_tpid_map`、`rs_qinq_xlate_map`（kind C/S）与 `rs_qinq_untag_map`（`user/loader/rswitch_loader.c:1906-2190`）。Parser 强制 VID 1..4094、`from != to`、`(port, dir, kind, from)` 唯一、每 profile 上限 `RS_MAX_PROFILE_XLATES`（2048），超过 1023 字符的行直接拒绝而不截断（`user/loader/profile_parser.c:917-1011`、`user/loader/profile_parser.c:1046-1048`）。`vlan_mode` 非 `qinq` 的端口携带翻译条目时 loader 告警并忽略（`user/loader/rswitch_loader.c:2000-2004`）。Loader 校验 S 翻译端点（ingress `to == s_vlan`，egress `from == s_vlan`），并对 untagged/S 翻译 profile 要求 `qinq`/`egress_qinq` 模块 ABI minor >= 3。
 
 ### 5.5 VLAN 定义
 
@@ -269,6 +274,12 @@ ports:                                # any entry here bypasses port_defaults
     c_vlan_range: "10-199"
     outer_tpid: 0x9100
     c_vlan_translate_in: "10:100, 11:101"
+    # outer TPID / S-VLAN translation / untagged provisioning (ABI 2.3)
+    # s_vlan_translate_in:  "500:300"
+    # s_vlan_translate_out: "300:500"
+    # untagged_c_vlan: 10
+    # untagged_pcp: 0
+    # untagged_dei: 0
     c_vlan_translate_out: "100:10, 101:11"
     mac_learning: true
   - interface: ens35
@@ -319,7 +330,7 @@ dhcp_snooping:
 | 翻译格式错误、自映射、重复、写在 `port_defaults` 下或行超过 1023 字符 | 解析 | `-EINVAL` | `user/loader/profile_parser.c:943-1007`、`user/loader/profile_parser.c:1182-1186` |
 | 翻译条目超过 2048 | 解析 | `-E2BIG` | `user/loader/profile_parser.c:917-921` |
 | Stage 覆盖越界或 stage 冲突 / 依赖缺失或循环 | 发现 / 校验 | Loader 失败并退出 1 | `user/loader/rswitch_loader.c:522-543`、`user/loader/rswitch_loader.c:624-637`、`user/loader/rswitch_loader.c:743-789`、`user/loader/rswitch_loader.c:4151-4154` |
-| QinQ 端口 `s_vlan`/C 范围非法或缺少 qinq Map | QinQ 配置 | `configure_qinq` 返回 -1，loader 退出 1 | `user/loader/rswitch_loader.c:1881-1902`、`user/loader/rswitch_loader.c:2020-2051`、`user/loader/rswitch_loader.c:4214-4217` |
+| QinQ 端口 `s_vlan`/C 范围、untagged 配置、S 翻译端点非法或缺少 qinq Map | QinQ 配置 | `configure_qinq` 返回 -1，loader 退出 1 | `user/loader/rswitch_loader.c:1881-1919`、`user/loader/rswitch_loader.c:2018-2190`、`user/loader/rswitch_loader.c:4214-4217` |
 | 指定端口接口不存在 | 端口/QinQ 配置 | 告警并跳过，非致命 | `user/loader/rswitch_loader.c:1698-1703`、`user/loader/rswitch_loader.c:2085-2089` |
 | 辅助 Hook 打开/加载/挂载失败；管理面 veth 或 VOQd 启动失败 | 挂载后 | 告警，继续剩余 Hook 或 fast-path | `user/loader/aux_hooks.c:125-176`、`user/loader/rswitch_loader.c:4259-4271` |
 
@@ -340,10 +351,10 @@ dhcp_snooping:
 | port_defaults 默认值、VLAN 模式枚举、DHCP snooping | Unit | `test/unit/test_profile_parser.c:248-261`、`test/unit/test_profile_parser.c:319-354` | 结构体默认值与解析字段匹配 |
 | QinQ outer_tpid 接受/拒绝与每端口隔离 | Unit | `test/unit/test_profile_parser.c:480-602` | 接受 0/0x88A8/0x9100/0x9200；拒绝 0x8100/垃圾值；默认 TPID 不复制到 ports |
 | C-VLAN 翻译列表、引号、拒绝路径、超长行、回滚 | Unit | `test/unit/test_profile_parser.c:607-935` | 合法列表解析；非法/自映射/重复/port_defaults 拒绝；>1023 行拒绝；丢弃条目回滚翻译 |
-| 2.2 套件结果 | Unit | `./build/test_profile_parser` | 25/25 tests passed |
+| 2.3 套件结果 | Unit | `./build/test_profile_parser` | 39/39 tests passed |
 | Profile 结构检查与 loader profile 可用性 | 集成 Shell | `test/integration/test_profiles.sh`、`test/integration/test_loader.sh:80-85` | 仅启发式检查，不运行 parser；loader 测试需要 root 与构建产物 |
 
-单元测试文件目前共 25 个用例；它不包含 `extends` 合并、`aux_xdp_hooks`、模块映射字段（`stage`、`optional`、`condition`、`config`）、`map_pin_namespace`、`management`、`voqd_config` 或 `vlans:` 解析的用例，尽管文档声称覆盖更广（`test/unit/test_profile_parser.c:986-1010`）。完整测试矩阵见计划中的 `docs/spec/09-TESTING-AND-VERIFICATION.md`。
+单元测试当前覆盖 39 个用例，包括 QinQ `outer_tpid`、C/S 翻译列表以及 `untagged_c_vlan`/`pcp`/`dei` 解析；不包含 `extends` 合并、`aux_xdp_hooks`、模块映射字段（`stage`、`optional`、`condition`、`config`）、`map_pin_namespace`、`management`、`voqd_config` 或 `vlans:` 解析用例（`test/unit/test_profile_parser.c`）。完整测试矩阵见 `docs/spec/zh-CN/09-TESTING-AND-VERIFICATION.md`。
 
 ## 9. 已知限制
 
@@ -367,7 +378,7 @@ dhcp_snooping:
 | `Scenario_Profiles.md:86` 在 `all.yaml` 中列出 `qinq`/`egress_qinq`；`SUPERSEDED_MAP.md:53` 与 `Documentation_Index.md:33` 声称 5 或 18 个 profile | `all.yaml` 两者都未列出；当前树为 6 个活跃 profile 与 21 个归档文件 | `etc/profiles/all.yaml:17-32`、`etc/profiles/*.yaml`、`etc/profiles/archive/` |
 | `Intent_Engine.md:135-137` 与 `policy_verify.py:93-121` 描述生成 profile 使用 `modules`、`egress_modules`、`config` | Parser 使用 `ingress`/`egress`；顶层 `modules` 与 `config` 被忽略；每模块配置位于条目的 `config:` 映射 | `user/loader/profile_parser.c:550-656`、`user/loader/profile_parser.c:1744-1802` |
 | `Module_Developer_Guide.md:108` 称 stage 覆盖不支持；`platform-backlog.md:30-115` 将 stage/optional/config/extends 标为未完成 | Parser 与 loader 已实现全部四项 | `user/loader/profile_parser.c:550-656`、`user/loader/profile_parser.c:222-496`、`user/loader/rswitch_loader.c:601-627` |
-| `QinQ_Module.md:89`、`180` 与 `product-backlog.md:19-21` 仍将 TPID/翻译测试或实现列为缺失 | ABI 2.2 的 parser/loader 打印与测试已覆盖 `outer_tpid`、翻译与 PCP/DEI（`607fb40`） | `test/unit/test_profile_parser.c:480-964`、`user/loader/rswitch_loader.c:1930-1973` |
+| `QinQ_Module.md` 与 `product-backlog.md` 旧措辞可能仍在描述 2.3 之前的缺口 | ABI 2.3 的 parser/loader 打印与测试已覆盖 `outer_tpid`、C/S 翻译、untagged 开通与 PCP/DEI（`f25a15d`） | `test/unit/test_profile_parser.c`、`user/loader/rswitch_loader.c:1906-2190` |
 
 ## 10. 参考
 

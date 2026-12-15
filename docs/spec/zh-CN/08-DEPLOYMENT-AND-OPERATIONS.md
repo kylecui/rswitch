@@ -1,6 +1,6 @@
 # 08. 部署与运维（`2.2.0`）
 
-> **权威基线**：`VERSION = 2.2.0`（`607fb40`）
+> **权威基线**：`VERSION = 2.2.0`（`f25a15d`）
 > **主要源码边界**：`Makefile`、`scripts/install.sh`、`scripts/uninstall.sh`、`scripts/build.sh`、`scripts/load.sh`、`scripts/unload.sh`、`scripts/hot-reload.sh`、`scripts/rswitch-init.sh`、`scripts/setup_veth_egress.sh`、`scripts/rswitch-mgmtd-start.sh`、`scripts/rswitch_start.sh`、`scripts/verify_pin_paths.sh`、`scripts/setup_nic_queues.sh`、`scripts/rswitch-failsafe.sh`、`etc/systemd/*.service`、`etc/profiles/*.yaml`、`user/loader/rswitch_loader.c`、`user/watchdog/watchdog.c`、`user/mgmt/mgmtd.c`、`user/mgmt/mgmt_iface.c`、`user/voqd/voqd.c`
 >
 > **唯一数据源**：当前仓库源码（`file:line`）；历史文档映射见 `docs/spec/SUPERSEDED_MAP.md`。
@@ -303,7 +303,7 @@ sudo bash scripts/install.sh --fhs -i ens34,ens35 -m eth0
 | 集成测试套件 | Loader、profile、pipeline、hot reload、VLAN、ACL、route 脚本 | `make integration-test`；`test/integration/run_all.sh` | 运行 7 个 shell 套件，任一套件失败则返回失败 |
 | 安装器 profile 测试 | Profile 选择器与 YAML 存在性 | `test/integration/test_install.sh` | 检查 5 个选择器 profile 存在与映射关系；不包含 `l2-qinq` |
 | 部署 smoke | 带测试 NIC 的实验室主机 | `rswitch_loader --profile etc/profiles/dumb.yaml --ifaces <if1,if2>`；`bpftool prog list`；`bpftool map show`；`rswitchctl show-pipeline`；`verify_pin_paths.sh` | Loader 挂载并打印模式；核心 pin 存在；流水线与统计可读 |
-| Manifest 与元数据检查 | 运行时发现 | `cat /run/rswitch/pipeline_manifest.json`；`bpftool map dump pinned /sys/fs/bpf/rs_meta`；`ip -d link show <iface>` | Manifest 列出预期模块与模式；`rs_meta` 匹配 ABI 2.2 capability；实际 XDP 模式与目标一致 |
+| Manifest 与元数据检查 | 运行时发现 | `cat /run/rswitch/pipeline_manifest.json`；`bpftool map dump pinned /sys/fs/bpf/rs_meta`；`ip -d link show <iface>` | Manifest 列出预期模块与模式；`rs_meta` 匹配 ABI 2.3 capability；实际 XDP 模式与目标一致 |
 | 性能基准 | BPF test-run 基准 | `make benchmark`；`test/benchmark/run_all.sh` | 历史文档中的 `make test-perf` 目标在当前 Makefile 中不存在 |
 
 ## 9. 已知限制

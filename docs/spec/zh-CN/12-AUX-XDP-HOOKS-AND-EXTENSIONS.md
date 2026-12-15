@@ -1,6 +1,6 @@
 # 12. Aux XDP Hook 与扩展机制（`2.2.0`）
 
-> **权威基线**：`VERSION = 2.2.0`（`607fb40`）
+> **权威基线**：`VERSION = 2.2.0`（`f25a15d`）
 > **主要源码边界**：`user/loader/aux_hooks.c`、`user/loader/aux_hooks.h`、`user/loader/profile_parser.h`、`user/loader/profile_parser.c`、`user/loader/rswitch_loader.c`、`user/ctl/rswitchctl.c`、`user/registry/registry.c`、`user/registry/registry.h`、`user/mgmt/mgmtd.c`、`user/events/event_consumer.c`、`user/agent/agent.c`、`user/controller/controller.c`、`user/controller/controller.h`、`sdk/include/rswitch_abi.h`、`sdk/include/rswitch_helpers.h`、`sdk/Makefile.module`、`sdk/templates/*.bpf.c`、`docs/development/Aux_XDP_Hooks.md`、`docs/development/Distributed_State_Sync.md`、`docs/development/QinQ_Module.md`、`docs/backlog/ecosystem-backlog.md`、`docs/marketplace/*`、`test/unit/test_profile_parser.c`、`test/integration/test_profiles.sh`
 >
 > **唯一数据源**：当前仓库源码（`file:line`）；历史文档映射见 `docs/spec/SUPERSEDED_MAP.md`。
@@ -62,7 +62,7 @@ flowchart LR
 | Map pin namespace | Aux object 通过 `bpf_object__open_file(path, NULL)` 打开，加载时未设置 namespace pin 路径 | `user/loader/aux_hooks.c:139-146`、`user/loader/rswitch_loader.c:1269-1321` |
 | Teardown | Cleanup 依次执行 `detach_xdp()`、`rs_aux_hooks_teardown()`、移除 manifest | `user/loader/rswitch_loader.c:3861-3865` |
 | Hot reload | Aux hook 仅在启动时应用一次；`hot_reload` 没有 aux hook 路径 | `user/loader/rswitch_loader.c:4255-4257` |
-| Capability 公布 | `RS_CAP_AUX_XDP_HOOKS` 是 `RS_CAPS_IMPLEMENTED`（`0x1ff`）的 bit 3 | `sdk/include/rswitch_abi.h:79`、`sdk/include/rswitch_abi.h:87-96`、`user/loader/rswitch_loader.c:993-1008` |
+| Capability 公布 | `RS_CAP_AUX_XDP_HOOKS` 是 `RS_CAPS_IMPLEMENTED`（`0xfff`）的 bit 3 | `sdk/include/rswitch_abi.h:79`、`sdk/include/rswitch_abi.h:87-96`、`user/loader/rswitch_loader.c:993-1008` |
 
 ## 3. 接口
 
@@ -210,7 +210,7 @@ aux_xdp_hooks:
 
 | 测试 | 范围 | 命令 / 位置 | 预期结果 |
 |---|---|---|---|
-| `test_profile_parser` | 单元，用户态 | `./build/test_profile_parser`；`test/unit/test_profile_parser.c:986-1014` | 运行 25 个用例，覆盖 defaults、profiles、VLAN 模式、DHCP snooping、TPID、translation 与 `l2-qinq`；没有解析 `aux_xdp_hooks`、`extends`、optional 模块或模块 `config:` 的用例 |
+| `test_profile_parser` | 单元，用户态 | `./build/test_profile_parser`；`test/unit/test_profile_parser.c:986-1014` | 运行 39 个用例，覆盖 defaults、profiles、VLAN 模式、DHCP snooping、QinQ TPID/C-S 翻译/untagged 键与 `l2-qinq`；没有解析 `aux_xdp_hooks`、`extends`、optional 模块或模块 `config:` 的用例 |
 | `test/integration/test_profiles.sh` | 集成，静态 profile 检查 | `bash test/integration/test_profiles.sh`；由 `test/integration/run_all.sh:28` 调用 | 需要 root 与已构建产物（`test/integration/test_profiles.sh:8-9`）；校验发布 profile 结构；没有发布 profile 使用 `aux_xdp_hooks` |
 | Aux hook parser 与继承 | 缺少单元覆盖 | 没有测试文件引用 `aux_xdp_hooks` 或 `rs_aux_hooks_*` | 缺口：parser、32 项上限、字段截断、非法 mode/boolean 拒绝以及 `extends` 复制/替换行为均未测试 |
 | Aux hook 挂载与 teardown | 缺少集成覆盖 | 没有测试执行 `rs_aux_hooks_apply()` 或 `rs_aux_hooks_teardown()` | 缺口：native/generic/auto 回退、实际模式查询、offload 命令、逐 hook 失败隔离、逆序 detach 与未挂载接口行为均未测试 |
@@ -231,7 +231,7 @@ aux_xdp_hooks:
 - **没有测试覆盖。** 没有单元或集成测试覆盖 aux hook 解析、挂载、回退、offload 或 teardown 路径（`test/unit/test_profile_parser.c:986-1014`、`docs/spec/en/09-TESTING-AND-VERIFICATION.md:211`）。
 - **脚手架 stage 限制缺陷。** `rswitchctl new-module` 拒绝 10-99（ingress）和 100-199（egress）之外的 stage，排除了 ABI 用户 stage 范围 200-299 与 400-499；SDK Quick Start 中 `--stage 210` 示例无法运行（`user/ctl/rswitchctl.c:1539-1546`、`sdk/include/rswitch_abi.h:219-223`、`sdk/docs/SDK_Quick_Start.md:260`）。
 - **打包与 registry 仅本地。** `.rsmod` 是 format version 1 的 tar 包，包含 `module.bpf.o`、`metadata.json` 和可选 `README.md`；install 校验 ABI major/minor 但不校验签名，registry index/install/publish 只使用本地目录（`user/ctl/rswitchctl.c:48`、`user/ctl/rswitchctl.c:696-760`、`user/registry/registry.c:21-22`、`user/registry/registry.c:507-590`、`user/registry/registry.c:793-830`）。`REGISTRY_DEFAULT_URL` 只有声明，没有被使用（`user/registry/registry.h:5`）。
-- **Marketplace 是静态目录。** `docs/marketplace/` 是抓取 `modules.json` 的 HTML 页面；目录共有 23 项，全部 `abi_version` 为 `1.0`（首项见 `docs/marketplace/modules.json:1-18`），因此落后于 ABI 2.2，也没有 QinQ 模块或 aux hook 元数据（`docs/marketplace/README.md:1-9`、`docs/marketplace/index.html:188-200`）。
+- **Marketplace 是静态目录。** `docs/marketplace/` 是抓取 `modules.json` 的 HTML 页面；目录共有 23 项，全部 `abi_version` 为 `1.0`（首项见 `docs/marketplace/modules.json:1-18`），因此落后于 ABI 2.3，也没有 QinQ 模块或 aux hook 元数据（`docs/marketplace/README.md:1-9`、`docs/marketplace/index.html:188-200`）。
 - **没有插件框架。** 源码树中没有插件 API、插件目录或插件 loader；扩展能力来自 SDK 模块、profile、管理 REST/CLI、事件总线消费者与 aux hook。
 - **Controller 与 agent 是原型。** 它们使用端口 9418 上的明文 TCP、固定 4 字节头和消息类型 1 至 8；未实现 gRPC/TLS。Agent 把下发的 config 与 profile 写入 `/var/lib/rswitch/agent/pushed_config.yaml` 和 `pushed_profile.yaml`，不应用也不重启 loader；controller 处理来自 agent 的 `MSG_CONFIG_PUSH`，但没有处理 `MSG_PROFILE_PUSH` 的分支（`user/controller/controller.h:7-19`、`user/controller/controller.c:372-500`、`user/agent/agent.c:31-32`、`user/agent/agent.c:369-378`）。
 - **Distributed state sync 未实现。** 只有 `docs/development/Distributed_State_Sync.md`；controller 协议没有 state update 或 vector clock 消息，也没有源码实现 MAC、route、ACL 或 conntrack 同步（`docs/development/Distributed_State_Sync.md:3`、`user/controller/controller.h:12-19`）。

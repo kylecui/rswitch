@@ -1,9 +1,9 @@
 # 03. ABI 与模块接口（`2.2.0`）
 
-> **权威基线**：`VERSION = 2.2.0`（`607fb40`）
+> **权威基线**：`VERSION = 2.2.0`（`f25a15d`）
 > **主要源码边界**：`sdk/include/rswitch_abi.h`、`sdk/include/rswitch_qinq_uapi.h`、`sdk/include/rswitch_module.h`、`sdk/include/rswitch_helpers.h`、`sdk/include/rswitch_maps.h`、`sdk/include/map_defs.h`、`sdk/include/rswitch_obs.h`、`bpf/core/dispatcher.bpf.c`、`bpf/modules/qinq.bpf.c`、`bpf/modules/egress_qinq.bpf.c`、`bpf/modules/qinq_map.h`、`user/loader/rswitch_loader.c`、`user/reload/hot_reload.c`、`sdk/Makefile.module`、`Makefile`
 >
-> **唯一数据源**：ABI 2.2 类型与常量以 `sdk/include/rswitch_abi.h` 为准；QinQ UAPI 类型以 `sdk/include/rswitch_qinq_uapi.h` 为准；运行时 ABI 与能力发现以 `/sys/fs/bpf/rs_meta` 为准
+> **唯一数据源**：ABI 2.3 类型与常量以 `sdk/include/rswitch_abi.h` 为准；QinQ UAPI 类型以 `sdk/include/rswitch_qinq_uapi.h` 为准；运行时 ABI 与能力发现以 `/sys/fs/bpf/rs_meta` 为准
 
 ---
 
@@ -11,7 +11,7 @@
 
 ## 1. 概述
 
-rSwitch 模块是编译后的 eBPF 对象，通过 `RS_DECLARE_MODULE` 在 `.rodata.mod` 中声明自身，通过 `rs_ctx_map` 共享每 CPU 的 `struct rs_ctx`，并通过 BPF tail call 将报文交给下一 Stage。本文定义 ABI 2.2 版本契约、加载期协商规则、`rs_ctx` 与 `rs_layers` 布局、模块元数据、Hook 与 Stage 范围、能力标志、共享 Map 与模块自有 Map、QinQ UAPI 类型、SDK 打包方式与升级规则。ABI 2.2 是在 2.1 之上的增量 Minor 版本：结构体大小与字段偏移不变，`rs_ctx.reserved[16]` 保持 2.1 分区，新增三个 QinQ 能力位与 `rswitch_qinq_uapi.h`。
+rSwitch 模块是编译后的 eBPF 对象，通过 `RS_DECLARE_MODULE` 在 `.rodata.mod` 中声明自身，通过 `rs_ctx_map` 共享每 CPU 的 `struct rs_ctx`，并通过 BPF tail call 将报文交给下一 Stage。本文定义 ABI 2.3 版本契约、加载期协商规则、`rs_ctx` 与 `rs_layers` 布局、模块元数据、Hook 与 Stage 范围、能力标志、共享 Map 与模块自有 Map、QinQ UAPI 类型、SDK 打包方式与升级规则。ABI 2.3 是在 2.2 之上的增量 Minor 版本：结构体大小与字段偏移不变，`rs_ctx.reserved[16]` 保持 2.1 分区，新增能力位 9-11 以及 `rs_qinq_untag_map` / `kind=S` QinQ UAPI；ABI 2.2（在 2.1 之上）新增了位 6-8 与 `rswitch_qinq_uapi.h`。
 
 ## 2. 架构
 
@@ -32,7 +32,7 @@ flowchart LR
 
 | 接口 / 规则 | 方向 | 契约 | 证据 |
 |---|---|---|---|
-| `RS_ABI_VERSION` 编码 | 编译期 | `((MAJOR << 16) \| MINOR)`；MAJOR 2、MINOR 2 得到 `0x00020002` | `sdk/include/rswitch_abi.h:56-64` |
+| `RS_ABI_VERSION` 编码 | 编译期 | `((MAJOR << 16) \| MINOR)`；MAJOR 2、MINOR 3 得到 `0x00020003` | `sdk/include/rswitch_abi.h:56-64` |
 | 语义化版本规则 | 契约 | MAJOR 破坏结构布局、偏移或稳定类型语义；MINOR 通过 `reserved[]` 增加字段、新标志、能力位、错误与 Drop 值、新类型或 Map；无编码的 PATCH 分量 | `sdk/include/rswitch_abi.h:56-64`, `docs/development/ABI_POLICY.md:10-17`, `sdk/include/rswitch_abi.h:73-74` |
 | Loader major 规则 | 加载 | `mod_major != plat_major` 拒绝 | `user/loader/rswitch_loader.c:383-388` |
 | Loader minor 规则 | 加载 | `mod_minor > plat_minor` 拒绝；`mod_minor < plat_minor` 接受并输出 DEBUG 注释 | `user/loader/rswitch_loader.c:390-399` |
@@ -40,16 +40,17 @@ flowchart LR
 | 拒绝处理 | 加载 | profile 引用的模块、`egress_final` 或 profile-less 模式下的任一模块被拒绝时中止发现；未被引用的陈旧对象仅 WARN 忽略 | `user/loader/rswitch_loader.c:680-697` |
 | Hot-reload 检查 | 重载 | 交换模块前重复执行相同的 major 与 minor 规则 | `user/reload/hot_reload.c:199-224` |
 
-ABI 2.2 协商矩阵（定性结论，来自 `user/loader/rswitch_loader.c:370-401`）：
+ABI 2.3 协商矩阵（定性结论，来自 `user/loader/rswitch_loader.c:370-401`）：
 
 | 模块 ABI | 平台 ABI | 结果 |
 |---|---|---|
-| 1.0 | 2.2 | REJECT（major 不匹配） |
-| 2.0 | 2.2 | ACCEPT（旧 Minor，DEBUG 注释） |
-| 2.1 | 2.2 | ACCEPT（旧 Minor，DEBUG 注释） |
-| 2.2 | 2.2 | ACCEPT |
-| 2.2 | 2.1 | REJECT（模块要求更新 Minor） |
-| 3.0 | 2.2 | REJECT（major 不匹配） |
+| 1.0 | 2.3 | REJECT（major 不匹配） |
+| 2.0 | 2.3 | ACCEPT（旧 Minor，DEBUG 注释） |
+| 2.1 | 2.3 | ACCEPT（旧 Minor，DEBUG 注释） |
+| 2.2 | 2.3 | ACCEPT（旧 Minor，DEBUG 注释） |
+| 2.3 | 2.3 | ACCEPT |
+| 2.3 | 2.2 | REJECT（模块要求更新 Minor） |
+| 3.0 | 2.3 | REJECT（major 不匹配） |
 
 稳定性标注与契约层级：
 
@@ -116,7 +117,7 @@ Drop 与可观测性 helper 接口：
 | Core 扁平 pin 名 | Core `rs_*` Map 扁平 pin 在 `/sys/fs/bpf/` 下；loader 读取 `/sys/fs/bpf/rs_ctx_map`、`rs_progs`、`rs_prog_chain`、`rs_port_config_map`、`rs_stats_map`、`rs_event_bus` 等名称 | `sdk/include/rswitch_helpers.h:165`, `user/loader/rswitch_loader.c:1020-1061` |
 | 命名空间模块 Map | 设置 `--pin-namespace` 或 `settings.map_pin_namespace` 时，非 `rs_*` 模块 Map pin 到 `/sys/fs/bpf/<namespace>/`；`rs_*` Map 与 dispatcher Map 保持扁平路径 | `user/loader/rswitch_loader.c:1269-1321`, `user/loader/rswitch_loader.c:1195-1210` |
 | `RS_MAC_TABLE_OWNER` | Owner 模块定义 `rs_mac_table` 并跳过 extern 与 MAC helpers；其他模块获得 extern 声明 | `sdk/include/rswitch_maps.h:216-231`, `sdk/include/rswitch_maps.h:349-373` |
-| QinQ 共享 Map | `qinq` ingress 持有 `rs_qinq_config_map`、`rs_qinq_tpid_map`、`rs_qinq_xlate_map`；`egress_qinq` 在加载前绑定到这些 pinned 实例，Owner 缺失时加载失败 | `bpf/modules/qinq_map.h:11-38`, `user/loader/rswitch_loader.c:1216-1267`, `user/loader/rswitch_loader.c:2018-2051` |
+| QinQ Map | `qinq` ingress 持有 `rs_qinq_config_map`、`rs_qinq_tpid_map`、`rs_qinq_xlate_map` 以及仅 ingress 使用的 `rs_qinq_untag_map`；`egress_qinq` 在加载前绑定三个共享 pinned 实例，Owner 缺失时加载失败 | `bpf/modules/qinq_map.h:11-54`, `user/loader/rswitch_loader.c:1216-1267`, `user/loader/rswitch_loader.c:2018-2051` |
 | 旧版 Map 头文件 | `map_defs.h`、`rswitch_bpf.h`、`module_abi.h` 输出弃用警告并转发到当前头文件 | `sdk/include/map_defs.h:12-23`, `sdk/include/rswitch_bpf.h:5-30`, `sdk/include/module_abi.h:14-16` |
 
 QinQ UAPI 头文件摘要（完整数据面行为见文档 11）：
@@ -128,12 +129,14 @@ QinQ UAPI 头文件摘要（完整数据面行为见文档 11）：
 | `RS_MAX_QINQ_XLATES` | `8192` | `rs_qinq_xlate_map` 最大表项数 | `sdk/include/rswitch_qinq_uapi.h:6`, `bpf/modules/qinq_map.h:32-38` |
 | `struct rs_qinq_tpid_cfg` | 4 字节：`outer_tpid` u16、`reserved` u16 | 以 ifindex 为 key 的 `rs_qinq_tpid_map` value | `sdk/include/rswitch_qinq_uapi.h:7`, `user/loader/rswitch_loader.c:2030-2039` |
 | `enum rs_qinq_xlate_dir` | ingress 0、egress 1 | `rs_qinq_xlate_map` key 中的翻译方向 | `sdk/include/rswitch_qinq_uapi.h:8`, `bpf/modules/egress_qinq.bpf.c:41-47` |
-| `enum rs_qinq_xlate_kind` | `RS_QINQ_XLATE_C = 0` | 客户 VLAN 翻译类型 | `sdk/include/rswitch_qinq_uapi.h:9` |
+| `enum rs_qinq_xlate_kind` | `RS_QINQ_XLATE_C = 0`、`RS_QINQ_XLATE_S = 1` | C-VLAN 或 S-VLAN 翻译类型 | `sdk/include/rswitch_qinq_uapi.h:9` |
 | `struct rs_qinq_xlate_key` | 8 字节：ifindex u32、vid u16、dir u8、kind u8 | 翻译查询 key | `sdk/include/rswitch_qinq_uapi.h:10` |
 | `struct rs_qinq_xlate_val` | 4 字节：new_vid u16、reserved u16 | 翻译结果 | `sdk/include/rswitch_qinq_uapi.h:11` |
+| `struct rs_qinq_untag_cfg` | 6 字节：c_vlan u16、pcp u8、dei u8、reserved u16 | 可选的 untagged/priority-tag 开通配置（c_vlan 为 0 表示关闭） | `sdk/include/rswitch_qinq_uapi.h:14` |
+| `rs_qinq_untag_map` | pinned HASH，ifindex -> `struct rs_qinq_untag_cfg` | 仅入向使用的 QinQ Map（不绑定进 `egress_qinq`） | `bpf/modules/qinq_map.h:44-53` |
 
 ## 4. 数据结构
-### 4.1 `struct rs_ctx` 与 `struct rs_layers`（ABI 2.2）
+### 4.1 `struct rs_ctx` 与 `struct rs_layers`（ABI 2.3）
 
 `sizeof(struct rs_ctx) == 144`；下表偏移由当前头文件计算得出，并与头文件注释及断言一致。结构体定义证据为 `sdk/include/rswitch_abi.h:296-333`；reserved 访问宏位于 `sdk/include/rswitch_abi.h:449-465`。
 
@@ -214,9 +217,12 @@ QinQ UAPI 头文件摘要（完整数据面行为见文档 11）：
 | 5 | `0x020` | `RS_CAP_FAILCLOSED_TAILCALL` | `RS_TAIL_CALL_NEXT_OR_DROP` 与 `RS_TAIL_CALL_EGRESS_OR_DROP` | `sdk/include/rswitch_abi.h:81` |
 | 6 | `0x040` | `RS_CAP_QINQ_TPID` | 通过 `rs_qinq_tpid_map` 配置每端口 QinQ 外层 TPID，取值 `0x88A8`、`0x9100`、`0x9200` | `sdk/include/rswitch_abi.h:82` |
 | 7 | `0x080` | `RS_CAP_QINQ_CVID_XLATE` | 通过 `rs_qinq_xlate_map` 实现每端口入向与出向 QinQ C-VLAN 翻译 | `sdk/include/rswitch_abi.h:83` |
+| 9 | `0x200` | `RS_CAP_QINQ_SVID_XLATE` | 通过 `rs_qinq_xlate_map`（`kind=S`）实现按端口 QinQ S-VLAN 双向翻译 | `sdk/include/rswitch_abi.h:85` |
+| 10 | `0x400` | `RS_CAP_QINQ_UNTAG_PROVISION` | 通过 `rs_qinq_untag_map` 实现可选的 untagged 与 priority-tag 自动开通 | `sdk/include/rswitch_abi.h:86` |
+| 11 | `0x800` | `RS_CAP_QINQ_ROUTED_REBUILD` | 无线上标签时由 `rs_ctx` 重建 egress C+S | `sdk/include/rswitch_abi.h:87` |
 | 8 | `0x100` | `RS_CAP_QINQ_INNER_PCP_DEI` | Egress 保留内层 C-tag PCP/DEI 与收到的外层 DEI | `sdk/include/rswitch_abi.h:84` |
 
-ABI 2.2 下 `RS_CAPS_IMPLEMENTED` 设置位 0-8，值为 `0x1ff`，`sdk/include/rswitch_abi.h:87-96`。
+ABI 2.3 下 `RS_CAPS_IMPLEMENTED` 设置位 0-11，值为 `0xfff`，`sdk/include/rswitch_abi.h:87-96`。
 
 ### 4.3 `struct rs_module_desc` 与 `struct rs_module_deps`
 
@@ -262,8 +268,8 @@ ABI 2.2 下 `RS_CAPS_IMPLEMENTED` 设置位 0-8，值为 `0x1ff`，`sdk/include/
 | `RS_DEFINE_PIPELINE_MAPS` | 未定义 | 编译宏在未直接包含 `rswitch_maps.h` 时通过该头文件生成具体 pipeline Map 定义 | `sdk/include/rswitch_helpers.h:257-259` |
 | `RS_MAC_TABLE_OWNER` | 未定义 | Owner 模块定义 `rs_mac_table` 并跳过 extern 声明与 MAC helpers | `sdk/include/rswitch_maps.h:216-231`, `sdk/include/rswitch_maps.h:349-373` |
 | `outer_tpid`（profile 键） | `0x88A8` / 0 | 十进制或 `0x` 十六进制；允许 `0x88A8`、`0x9100`、`0x9200`；0 或省略表示 `0x88A8`；`0x8100` 与其他值解析失败 | `docs/development/QinQ_Module.md:114`, `user/loader/profile_parser.c:817` |
-| `c_vlan_translate_in` / `c_vlan_translate_out` | 空，恒等翻译 | 仅限 `ports:` 的每端口配置；十进制 VID 1-4094；`from != to`；不得重复 `from`；每 profile 最多 2048 条；写入 `rs_qinq_xlate_map` | `docs/development/QinQ_Module.md:115-120`, `user/loader/profile_parser.c:37-41`, `user/loader/rswitch_loader.c:2007-2011` |
-| `RS_ABI_VERSION_MAJOR` / `MINOR` | 2 / 2 | 编译期常量，由 `RS_DECLARE_MODULE` 嵌入每个模块描述符 | `sdk/include/rswitch_abi.h:56-64`, `sdk/include/rswitch_abi.h:161-170` |
+| `c_vlan_translate_in` / `c_vlan_translate_out`、`s_vlan_translate_in` / `s_vlan_translate_out` | 空，恒等翻译 | 仅限 `ports:` 的每端口配置；十进制 VID 1-4094；`from != to`；同一 `(port, dir, kind)` 下 `from` 唯一；每 profile 最多 2048 条；`c_*` 为 kind C、`s_*` 为 kind S 写入 `rs_qinq_xlate_map`；S 入向项的 `to` 必须等于端口 `s_vlan`，S 出向项的 `from` 必须等于端口 `s_vlan` | `docs/development/QinQ_Module.md:115-125`, `user/loader/profile_parser.c:37-41`, `user/loader/rswitch_loader.c:1950-2010` |
+| `RS_ABI_VERSION_MAJOR` / `MINOR` | 2 / 3 | 编译期常量，由 `RS_DECLARE_MODULE` 嵌入每个模块描述符 | `sdk/include/rswitch_abi.h:56-64`, `sdk/include/rswitch_abi.h:161-170` |
 
 ## 6. 生命周期与失败处理
 ### 6.1 构建与 SDK 打包
@@ -304,9 +310,10 @@ ABI 2.2 下 `RS_CAPS_IMPLEMENTED` 设置位 0-8，值为 `0x1ff`，`sdk/include/
 |---|---|---|---|
 | 1.0 到 2.0 | Major 升级；`rs_ctx.reserved` 从 4 字扩展为 16 字（16 字节到 64 字节）；用户 Stage 与事件范围；`RS_FLAG_MAY_REDIRECT`；`RS_DEPENDS_ON`；统一 SDK 头文件 | 所有 v1 对象必须重新编译；loader 将旧裸值 `1` 解码为 1.0 并在 2.x 拒绝；迁移文档覆盖 include 与头文件变化 | `docs/development/ABI_Migration_v1_to_v2.md:1-50`, `docs/development/ABI_POLICY.md:254-257`, `user/loader/rswitch_loader.c:377-388` |
 | 2.0 到 2.1 | 划分 `rs_ctx.reserved[16]`：user 字节 0-47、core 字节 48-63；四个 core 访问宏；新增 `RS_DROP_UNHANDLED = 101`；新增 `rs_ctx` 布局断言、`rs_meta` Map 与加载期协商 | 结构体大小与所有字段偏移不变；使用低 reserved 字节（例如 `jz_sniff_rn` 使用字节 0-7）的下游无需迁移；core 元数据写入 `reserved[12..15]` | `docs/development/ABI_POLICY.md:255`, `sdk/include/rswitch_abi.h:447-465`, `sdk/include/rswitch_abi.h:336-339`, `docs/development/ABI_POLICY.md:176-186` |
-| 2.1 到 2.2 | 新增位 6-8 能力位：QinQ TPID、C-VLAN 翻译、内层 PCP/DEI；`RS_CAPS_IMPLEMENTED = 0x1ff`；新增 `rswitch_qinq_uapi.h`；新增增量 QinQ Map；core parser 识别 `0x9100` 与 `0x9200` | 无结构体布局变化，无新增 reserved 分配，无 pad 复用；缺失 TPID 或翻译项时保持 2.2 之前默认行为；绑定 core 解析结果的下游在所有端口上都会将 `0x9100` 与 `0x9200` 解析为 VLAN 标签 | `docs/development/ABI_POLICY.md:81-89`, `docs/development/ABI_POLICY.md:254`, `sdk/include/rswitch_abi.h:76-96`, `sdk/include/rswitch_qinq_uapi.h:1-12`, `bpf/include/parsing_helpers.h:156-162`, `docs/development/QinQ_Module.md:58` |
+| 2.1 到 2.2 | 新增位 6-8 能力位：QinQ TPID、C-VLAN 翻译、内层 PCP/DEI（`RS_CAPS_IMPLEMENTED = 0x1ff`）；新增 `rswitch_qinq_uapi.h`；新增增量 QinQ Map；core parser 识别 `0x9100` 与 `0x9200` | 无结构体布局变化，无新增 reserved 分配，无 pad 复用；缺失 TPID 或翻译项时保持 2.2 之前默认行为；绑定 core 解析结果的下游在所有端口上都会将 `0x9100` 与 `0x9200` 解析为 VLAN 标签 | `docs/development/ABI_POLICY.md:81-89`, `sdk/include/rswitch_abi.h:76-96`, `bpf/include/parsing_helpers.h:156-162` |
+| 2.2 到 2.3 | 新增位 9-11 能力位：QinQ S-VLAN 翻译、untagged 开通、routed/stripped 重建（`RS_CAPS_IMPLEMENTED = 0xfff`）；新增 `rs_qinq_untag_map`；新增 `RS_QINQ_XLATE_S` 类型 | 无结构体布局变化，无新增 reserved 分配，无 pad 复用；缺失新配置时保持 2.3 之前行为 | `docs/development/ABI_POLICY.md:81-92`, `sdk/include/rswitch_abi.h:76-102`, `sdk/include/rswitch_qinq_uapi.h:1-14` |
 
-下游说明：`jz_sniff_rn` 是绑定 core 解析 ABI 的生产下游，并使用 `rs_ctx` reserved 字节 0-7 保存自身状态，`sdk/docs/SDK_Quick_Start.md:920-949`、`docs/development/ABI_POLICY.md:180-186`。自 ABI 2.2 起，共享 `parse_ethhdr_vlan()` 将 `0x8100`、`0x88A8`、`0x9100`、`0x9200` 均视为 VLAN TPID，因此此类下游会看到 `0x9100` 与 `0x9200` 帧被解析进 `layers.vlan_ids`、`layers.vlan_depth` 并相应移动 L3 偏移，`bpf/include/parsing_helpers.h:156-162`、`bpf/include/rswitch_parsing.h:57`、`docs/development/QinQ_Module.md:58`。
+下游说明：`jz_sniff_rn` 是绑定 core 解析 ABI 的生产下游，并使用 `rs_ctx` reserved 字节 0-7 保存自身状态，`sdk/docs/SDK_Quick_Start.md:920-949`、`docs/development/ABI_POLICY.md:180-186`。自 ABI 2.3 起，共享 `parse_ethhdr_vlan()` 将 `0x8100`、`0x88A8`、`0x9100`、`0x9200` 均视为 VLAN TPID，因此此类下游会看到 `0x9100` 与 `0x9200` 帧被解析进 `layers.vlan_ids`、`layers.vlan_depth` 并相应移动 L3 偏移，`bpf/include/parsing_helpers.h:156-162`、`bpf/include/rswitch_parsing.h:57`、`docs/development/QinQ_Module.md:58`。
 
 ## 7. 可观测性
 
@@ -326,7 +333,7 @@ ABI 2.2 下 `RS_CAPS_IMPLEMENTED` 设置位 0-8，值为 `0x1ff`，`sdk/include/
 | 编译期布局守卫 | 编译 / 单元 | `make vmlinux && make` 会包含 `rswitch_abi.h` | `rs_abi_meta == 48` 与 `rs_ctx` reserved 断言编译通过；布局变化会阻断构建（`sdk/include/rswitch_abi.h:119`, `sdk/include/rswitch_abi.h:336-339`） |
 | QinQ ingress 单元 | 单元，`BPF_PROG_TEST_RUN` | `sudo ./build/test_qinq build/bpf/qinq.bpf.o`；`test/unit/run_tests.sh:95` | 覆盖 ingress 默认 TPID 与恒等翻译路径、包括 `RS_DROP_VLAN_FILTER = 16` 的 Drop 原因、标签压入与元数据（`test/unit/test_qinq.c:27`, `docs/development/QinQ_Module.md:78-89`） |
 | `egress_qinq` 加载与 Map 形态 | 单元 | `test/unit/test_egress_qinq.c`，通过 `test/unit/run_tests.sh:98-99` 运行 | 对象以 `XDP_DEVMAP` 类型加载且 Map 形态符合预期；开发内核不支持 devmap 的 `BPF_PROG_TEST_RUN`，不执行标签重写（`test/unit/test_egress_qinq.c:18-19`, `test/unit/test_egress_qinq.c:118-125`, `docs/development/QinQ_Module.md:91`） |
-| QinQ e2e 重定向 | 集成，需 root 与 veth | `make test-qinq-e2e` | 真实 devmap 重定向标签重写；case 3 的 PCP 期望未跟随 ABI 2.2 内层 C-tag 保留行为更新（`Makefile:616-618`, `docs/development/QinQ_Module.md:91`） |
+| QinQ e2e 重定向 | 集成，需 root 与 veth | `make test-qinq-e2e` | 真实 devmap 重定向标签重写；36 个向量、685 条断言覆盖 TPID、C/S 翻译、PCP/DEI 与 routed/stripped 重建（`Makefile:616-618`, `test/integration/run_qinq_e2e.sh`） |
 | ABI 协商与 `rs_meta` 发布 | 覆盖缺口 | 无单元测试；手工执行 `bpftool map dump pinned /sys/fs/bpf/rs_meta` | 运行时 Map 内容与 loader 发布字段一致；无自动化回归测试 |
 
 ## 9. 已知限制
@@ -337,8 +344,8 @@ ABI 2.2 下 `RS_CAPS_IMPLEMENTED` 设置位 0-8，值为 `0x1ff`，`sdk/include/
 - `sdk/include/rswitch_qinq_uapi.h` 不包含平台类型头文件；包含前需要先通过 `vmlinux.h` 或 `<linux/types.h>` 定义 `__u16` 与 `__u32`（`sdk/include/rswitch_qinq_uapi.h:1-12`、`bpf/modules/qinq_map.h:6-9`）。
 - 历史文档与源码存在偏差：`docs/development/API_Reference_Generated.md:547-551` 仍报告 ABI 1.0；`docs/development/API_Reference.md:99-107` 遗漏 `RS_FLAG_MAY_REDIRECT`；`docs/development/API_Reference.md:290-301` 列出过时的 0-7 Drop 值，`docs/development/API_Reference.md:564-570` 仅列 ABI 1；`docs/development/Module_Developer_Guide.md:535` 仍称 pipeline manifest 正在添加，而 `write_pipeline_manifest()` 已存在于 `user/loader/rswitch_loader.c:3305-3445`；`sdk/docs/SDK_Quick_Start.md:339` 仍写 ABI v2.0 `0x00020000`，`sdk/docs/SDK_Quick_Start.md:407` 将 `reserved[16]` 描述为通用未来空间而非 2.1 分区；`sdk/docs/SDK_Quick_Start.md:11-20` 遗漏 `rswitch_qinq_uapi.h` 与 `rswitch_obs.h`；`sdk/docs/Module_Development_Spec.md:75-81` 要求旧式相对 include，`sdk/docs/Module_Development_Spec.md:143-148` 遗漏 `RS_FLAG_NEED_VLAN_INFO`。
 - 兼容头文件中的旧版版本宏仍报告 1.0.0（`sdk/include/rswitch_common.h:50-52`）；以 `rswitch_abi.h` 中的 ABI 版本为准。`make install-sdk` 默认将 pkg-config 版本设为 `RSWITCH_VERSION` 的 `2.0.0`，除非显式覆盖（`Makefile:738`）。
-- 单元测试未覆盖 ABI 协商拒绝路径、宿主 `rs_meta` 发布，也未覆盖非默认 QinQ TPID、翻译与内层 PCP/DEI 行为；QinQ 缺口与过时的 e2e case 3 期望记录在 `docs/development/QinQ_Module.md:91` 与 `docs/development/QinQ_Module.md:173-182`。
-- QinQ ingress 不会自动开通 untagged 客户帧，S-VLAN 不由表驱动，翻译项在解析期不校验 VLAN membership；参见 `docs/development/QinQ_Module.md:173-182` 与文档 11。
+- 单元测试未覆盖 ABI 协商拒绝路径与宿主 `rs_meta` 发布；egress devmap 的 `BPF_PROG_TEST_RUN` 在部分内核不支持，改由隔离 netns 的 e2e redirect 测试覆盖。
+- QinQ untagged 开通为可选项；真正剥离标签后内层 PCP/DEI 不保留（见文档 11）；翻译端点由 loader 校验（S ingress 映射到 `s_vlan`，S egress 从 `s_vlan` 映射）。
 
 ## 10. 参考
 

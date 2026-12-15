@@ -1,6 +1,6 @@
 # rSwitch Technical Specification Suite (`2.2.0`)
 
-> **Authoritative baseline**: `VERSION = 2.2.0` | Git HEAD `607fb40`
+> **Authoritative baseline**: `VERSION = 2.2.0` | Git HEAD `f25a15d`
 >
 > **Code-First SSOT principle**: This directory (`docs/spec/en/`) is the English authoritative specification curated from the repository source. When legacy docs conflict with the current tree, this spec and its inline `file:line` evidence take precedence; legacy coverage is tracked in [SUPERSEDED_MAP.md](../SUPERSEDED_MAP.md).
 >

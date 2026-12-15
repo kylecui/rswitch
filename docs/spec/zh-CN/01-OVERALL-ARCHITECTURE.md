@@ -1,6 +1,6 @@
 # 01. 总体架构（`2.2.0`）
 
-> **权威基线**：`VERSION = 2.2.0`（`607fb40`）
+> **权威基线**：`VERSION = 2.2.0`（`f25a15d`）
 > **主要源码边界**：`bpf/core/`、`bpf/modules/`、`sdk/include/`、`user/`、`etc/profiles/`、`etc/systemd/`、`scripts/`、`test/`
 >
 > **唯一数据源**：当前仓库源码（`file:line`）；历史文档映射见 `docs/spec/SUPERSEDED_MAP.md`。
@@ -11,11 +11,11 @@
 
 ## 1. 概述
 
-rSwitch 是一个 profile 驱动、可重构的 Linux XDP 交换机。数据平面由统一的入向 XDP dispatcher 与 devmap 出向 hook 组成，两者各自运行一条由 YAML profile 选择的有序 BPF 模块 tail-call 链。当前源码树面向 ABI 2.2（`sdk/include/rswitch_abi.h:56-58`），包含 `bpf/modules/` 下 28 个模块对象和 2 个核心对象（`bpf/core/dispatcher.bpf.c`、`bpf/core/egress.bpf.c`），`etc/profiles/` 提供 6 个活跃 profile，历史 profile 归档在 `etc/profiles/archive/`。带版本的 profile 行为以源码为第一依据，并在本规范中用行内证据固化。
+rSwitch 是一个 profile 驱动、可重构的 Linux XDP 交换机。数据平面由统一的入向 XDP dispatcher 与 devmap 出向 hook 组成，两者各自运行一条由 YAML profile 选择的有序 BPF 模块 tail-call 链。当前源码树面向 ABI 2.3（`sdk/include/rswitch_abi.h:56-58`），包含 `bpf/modules/` 下 28 个模块对象和 2 个核心对象（`bpf/core/dispatcher.bpf.c`、`bpf/core/egress.bpf.c`），`etc/profiles/` 提供 6 个活跃 profile，历史 profile 归档在 `etc/profiles/archive/`。带版本的 profile 行为以源码为第一依据，并在本规范中用行内证据固化。
 
 | 项目 | 当前状态 | 证据 |
 |---|---|---|
-| 版本基线 / ABI | `2.2.0` 基线；ABI `MAJOR=2`、`MINOR=2` | `sdk/include/rswitch_abi.h:56-58` |
+| 版本基线 / ABI | `2.2.0` 基线；ABI `MAJOR=2`、`MINOR=3` | `sdk/include/rswitch_abi.h:56-58` |
 | 入向入口 | `rswitch_dispatcher` XDP 程序，按 profile 进入 tail-call 链 | `bpf/core/dispatcher.bpf.c:207-285` |
 | 出向入口 | `rswitch_egress` devmap 程序，进入出向 tail-call 链 | `bpf/core/egress.bpf.c:55-162` |
 | 核心对象 | `dispatcher.bpf.o`、`egress.bpf.o`，先于模块加载 | `user/loader/rswitch_loader.c:834-971` |
@@ -225,7 +225,7 @@ flowchart LR
 
 | 观测面 | 内容 | 访问路径 | 证据 |
 |---|---|---|---|
-| ABI/能力发现 | `rs_meta` Map key `0` 提供 ABI major/minor、`RS_CAPS_IMPLEMENTED`（`0x1ff`，含 QinQ 位）与版本字符串 | 常驻 Map `/sys/fs/bpf/rs_meta`；由 loader 写入 | `bpf/core/dispatcher.bpf.c:39-45`、`sdk/include/rswitch_abi.h:76-119`、`user/loader/rswitch_loader.c:982-1010` |
+| ABI/能力发现 | `rs_meta` Map key `0` 提供 ABI major/minor、`RS_CAPS_IMPLEMENTED`（`0xfff`，含 QinQ 位）与版本字符串 | 常驻 Map `/sys/fs/bpf/rs_meta`；由 loader 写入 | `bpf/core/dispatcher.bpf.c:39-45`、`sdk/include/rswitch_abi.h:76-119`、`user/loader/rswitch_loader.c:982-1010` |
 | 每端口与每模块计数 | RX/TX/drop/error 字节与报文计数，模块处理计数 | `rs_stats_map`、`rs_module_stats_map`；`rswitchctl show-stats`、mgmtd、telemetry | `bpf/core/map_defs.h:205-245`、`user/ctl/rswitchctl_extended.c:243-267`、`user/loader/rswitch_loader.c:1013-1131` |
 | L0 遥测 Map | 观测配置、动作/stage 计数、drop 原因计数、直方图、stage 命中 | `rs_obs_cfg_map`、`rs_obs_stats_map`、`rs_drop_stats_map`、`rs_hist_map`、`rs_stage_hit_map`；`rsdiag` 与 exporter | `bpf/core/map_defs.h:247-299`、`user/tools/rsdiag.c:258-290`、`user/telemetry/telemetry.c:28-34` |
 | 结构化事件 | 模块与 loader/hot-reload 写入的 ringbuf 事件 | `rs_event_bus`（1 MiB）；`rswitch-events` 消费 MAC/policy/error 事件 | `sdk/include/rswitch_maps.h:182-187`、`sdk/include/rswitch_helpers.h:384-394`、`user/events/event_consumer.c:254-288` |
@@ -253,7 +253,7 @@ flowchart LR
 - QinQ 不会自动开通未打标签的客户报文：QinQ 端口上的 untagged 报文按 VLAN filter miss 丢弃，且没有每端口默认 C-VLAN（`docs/development/QinQ_Module.md:177`、`bpf/modules/qinq.bpf.c:31-34`）。
 - QinQ 的 S-VLAN 不是表驱动：`s_vlan` 按端口配置并在出向重新写入，因此没有 S-VLAN 到 S-VLAN 的映射表或多 S 翻译能力（`docs/development/QinQ_Module.md:22`、`docs/development/QinQ_Module.md:74`、`docs/development/QinQ_Module.md:178`）。
 - QinQ C-VLAN 翻译项在加载期只校验语法、重复和 profile 上限，不校验 C-VLAN 范围或 VLAN 成员关系；非法 internal VID 会在运行期丢包（`docs/development/QinQ_Module.md:179`、`user/loader/rswitch_loader.c:1982-2051`）。
-- QinQ ABI 2.2 行为缺少测试覆盖：non-default TPID、翻译项与 PCP/DEI 透传均未被测试覆盖；e2e case 3 仍断言两个标签都取 `ctx->prio`（`docs/development/QinQ_Module.md:91`、`docs/development/QinQ_Module.md:180`）。
+- QinQ 的 untagged/priority-tag 自动开通需通过 profile（`untagged_c_vlan`）显式开启；未开启时 untagged 帧仍被丢弃。真正剥离标签后内层 PCP/DEI 无法保留（egress 以 PCP=`ctx->prio & 7`、DEI=0 重建 VID/S；普通 routed/NAT 报文保留线上标签，因此 PCP/DEI 可保留）。不支持多层 S-tag 堆叠（见 `docs/spec/zh-CN/11-QINQ-MODULE.md`）。
 - 出向 devmap 入口与入向 fail-closed 模块行为不同：缺失 `rs_prog_chain[0]` 或出向 tail-call 失败时返回 `XDP_PASS` 而不是丢包（`bpf/core/egress.bpf.c:138-161`、`sdk/include/rswitch_helpers.h:543-558`）。
 - `veth_egress` 声明 stage `0`，作为独立 XDP 程序挂载在 `veth_voq_out`，因此不在入向/出向 tail-call 链和 stage 范围校验路径内（`bpf/modules/veth_egress.bpf.c:12-18`、`user/loader/rswitch_loader.c:3892-3899`）。
 

@@ -1,6 +1,6 @@
 # 07. 管理、可观测性与工具（`2.2.0`）
 
-> **权威基线**：`VERSION = 2.2.0`（`607fb40`）
+> **权威基线**：`VERSION = 2.2.0`（`f25a15d`）
 > **主要源码边界**：`user/mgmt/`、`web/`、`user/tools/`、`user/ctl/`、`user/exporter/`、`user/telemetry/`、`user/events/`、`user/sflow/`、`user/voqd/`、`user/loader/rswitch_loader.c`、`sdk/include/rswitch_obs.h`、`sdk/include/rswitch_maps.h`、`sdk/include/rswitch_abi.h`、`bpf/diag/`、`etc/systemd/`、`Makefile`
 >
 > **唯一数据源**：当前仓库源码（`file:line`）；历史文档映射见 `docs/spec/SUPERSEDED_MAP.md`。
@@ -285,7 +285,7 @@ L0 仪表始终开启：模块调用 `RS_OBS_STAGE_HIT`、`RS_RECORD_DROP` 与 `
 
 | 观测面 | 数据产物 | 细节 | 证据 |
 |---|---|---|---|
-| 流水线 ABI 与清单 | `/sys/fs/bpf/rs_meta`、`/run/rswitch/pipeline_manifest.json` | ABI 2.2、能力掩码、版本字符串；入向与出向 slot、模块名、Stage、程序 ID、接口与 XDP 模式 | `user/loader/rswitch_loader.c:982-1010`、`user/loader/rswitch_loader.c:3305-3448`、`sdk/include/rswitch_abi.h:56-96` |
+| 流水线 ABI 与清单 | `/sys/fs/bpf/rs_meta`、`/run/rswitch/pipeline_manifest.json` | ABI 2.3、能力掩码、版本字符串；入向与出向 slot、模块名、Stage、程序 ID、接口与 XDP 模式 | `user/loader/rswitch_loader.c:982-1010`、`user/loader/rswitch_loader.c:3305-3448`、`sdk/include/rswitch_abi.h:56-96` |
 | `rswitch-prometheus` 指标族 | Counter 与 Gauge | `rswitch_port_rx/tx_packets_total`、字节、drop/error；`rswitch_module_packets_*` 与字节；`rswitch_voqd_mode`、`rswitch_voqd_queue_depth`；`rswitch_mac_table_entries`、`rswitch_vlan_count`、`rswitch_uptime_seconds`、`rswitch_info`；`rswitch_obs_stage_packets_total`、`rswitch_obs_stage_bytes_total`、`rswitch_drop_reason_total`、`rswitch_profile_stage_hit_total`、`rswitch_obs_config` | `user/exporter/prometheus_exporter.c:106-139`、`user/exporter/prometheus_exporter.c:766-897` |
 | `rswitch-telemetry` 指标族 | Counter 与 Gauge | `rswitch_rx_packets`、`rswitch_rx_bytes`、`rswitch_voqd_mode`、`rswitch_voqd_failovers`、`rswitch_cpu_percent`、`rswitch_memory_mb`、`rswitch_obs_config_level`、`rswitch_obs_config_sample_ppm`、`rswitch_obs_config_event_mask`、`rswitch_obs_config_burst_limit`、`rswitch_top_drop_packets` | `user/telemetry/telemetry.c:444-531` |
 | 事件流 | `rs_event_bus` | 多个读者都会收到同样的事件；`mgmtd` 持久化审计与 BPF 事件行并通过 `/api/ws` 广播；`rswitch-events`、`rswitch-sflow` 与 `rswitchctl dev trace` 是额外消费者 | `user/mgmt/mgmtd.c:2087-2113`、`user/events/event_consumer.c:121-139`、`user/sflow/sflow_export.c:645-659`、`user/ctl/rswitchctl_dev.c:661-703` |

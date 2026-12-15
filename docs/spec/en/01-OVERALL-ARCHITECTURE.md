@@ -1,6 +1,6 @@
 # 01. Overall Architecture (`2.2.0`)
 
-> **Authoritative baseline**: `VERSION = 2.2.0` (`607fb40`)
+> **Authoritative baseline**: `VERSION = 2.2.0` (`f25a15d`)
 > **Source scope**: `bpf/core/`, `bpf/modules/`, `sdk/include/`, `user/`, `etc/profiles/`, `etc/systemd/`, `scripts/`, `test/`
 >
 > **Single source of truth**: repository source (`file:line`); legacy documents are tracked in `docs/spec/SUPERSEDED_MAP.md`.
@@ -11,11 +11,11 @@
 
 ## 1. Overview
 
-rSwitch is a profile-driven, reconfigurable Linux XDP switch. Its data plane combines a unified ingress XDP dispatcher with a devmap egress hook, each running an ordered chain of optional BPF modules selected by a YAML profile. The current tree targets ABI 2.2 (`sdk/include/rswitch_abi.h:56-58`), ships 28 module objects under `bpf/modules/` plus two core objects (`bpf/core/dispatcher.bpf.c`, `bpf/core/egress.bpf.c`), and provides six active profiles under `etc/profiles/` with legacy profiles under `etc/profiles/archive/`. Versioned, profile-scoped behavior is expressed in source first and documented here with inline evidence.
+rSwitch is a profile-driven, reconfigurable Linux XDP switch. Its data plane combines a unified ingress XDP dispatcher with a devmap egress hook, each running an ordered chain of optional BPF modules selected by a YAML profile. The current tree targets ABI 2.3 (`sdk/include/rswitch_abi.h:56-58`), ships 28 module objects under `bpf/modules/` plus two core objects (`bpf/core/dispatcher.bpf.c`, `bpf/core/egress.bpf.c`), and provides six active profiles under `etc/profiles/` with legacy profiles under `etc/profiles/archive/`. Versioned, profile-scoped behavior is expressed in source first and documented here with inline evidence.
 
 | Aspect | Current state | Evidence |
 |---|---|---|
-| Version baseline / ABI | `2.2.0` baseline; ABI `MAJOR=2`, `MINOR=2` | `sdk/include/rswitch_abi.h:56-58` |
+| Version baseline / ABI | `2.2.0` baseline; ABI `MAJOR=2`, `MINOR=3` | `sdk/include/rswitch_abi.h:56-58` |
 | Ingress entry | `rswitch_dispatcher` XDP program, profile-selected tail-call chain | `bpf/core/dispatcher.bpf.c:207-285` |
 | Egress entry | `rswitch_egress` devmap program, egress tail-call chain | `bpf/core/egress.bpf.c:55-162` |
 | Core objects | `dispatcher.bpf.o`, `egress.bpf.o` loaded before modules | `user/loader/rswitch_loader.c:834-971` |
@@ -225,7 +225,7 @@ Active profiles under `etc/profiles/` (legacy profiles are archived under `etc/p
 
 | Surface | Content | Access path | Evidence |
 |---|---|---|---|
-| ABI/capability discovery | `rs_meta` map key `0` carries ABI major/minor, `RS_CAPS_IMPLEMENTED` (`0x1ff` including QinQ bits), version string | Pinned map `/sys/fs/bpf/rs_meta`; populated by loader | `bpf/core/dispatcher.bpf.c:39-45`, `sdk/include/rswitch_abi.h:76-119`, `user/loader/rswitch_loader.c:982-1010` |
+| ABI/capability discovery | `rs_meta` map key `0` carries ABI major/minor, `RS_CAPS_IMPLEMENTED` (`0xfff` including QinQ bits), version string | Pinned map `/sys/fs/bpf/rs_meta`; populated by loader | `bpf/core/dispatcher.bpf.c:39-45`, `sdk/include/rswitch_abi.h:76-119`, `user/loader/rswitch_loader.c:982-1010` |
 | Per-port and per-module counters | RX/TX/drop/error bytes and packets, module processing counters | `rs_stats_map`, `rs_module_stats_map`; `rswitchctl show-stats`, mgmtd, telemetry | `bpf/core/map_defs.h:205-245`, `user/ctl/rswitchctl_extended.c:243-267`, `user/loader/rswitch_loader.c:1013-1131` |
 | L0 telemetry maps | Observation config, action/stage counts, drop reason counts, histogram, stage hits | `rs_obs_cfg_map`, `rs_obs_stats_map`, `rs_drop_stats_map`, `rs_hist_map`, `rs_stage_hit_map`; `rsdiag` and exporters | `bpf/core/map_defs.h:247-299`, `user/tools/rsdiag.c:258-290`, `user/telemetry/telemetry.c:28-34` |
 | Structured events | Ring buffer event records emitted by modules and loader/hot-reload | `rs_event_bus` (1 MiB); `rswitch-events` consumes MAC/policy/error events | `sdk/include/rswitch_maps.h:182-187`, `sdk/include/rswitch_helpers.h:384-394`, `user/events/event_consumer.c:254-288` |
@@ -253,7 +253,7 @@ Active profiles under `etc/profiles/` (legacy profiles are archived under `etc/p
 - QinQ does not auto-provision untagged customer frames: untagged frames on a QinQ port are dropped as a VLAN filter miss, and there is no per-port default C-VLAN (`docs/development/QinQ_Module.md:177`, `bpf/modules/qinq.bpf.c:31-34`).
 - The QinQ S-VLAN is not table-driven: `s_vlan` is per-port and is re-emitted on egress, so there is no S-VLAN-to-S-VLAN mapping table or multi-S translation (`docs/development/QinQ_Module.md:22`, `docs/development/QinQ_Module.md:74`, `docs/development/QinQ_Module.md:178`).
 - QinQ C-VLAN translation entries are validated for syntax, duplicates, and profile cap at load time, but not against the C-VLAN range or VLAN membership; invalid internal VIDs are dropped at runtime (`docs/development/QinQ_Module.md:179`, `user/loader/rswitch_loader.c:1982-2051`).
-- QinQ ABI 2.2 behavior lacks test coverage for non-default TPID, translation entries, and PCP/DEI carry-through; the e2e case 3 assertion still expects both tags to get `ctx->prio` (`docs/development/QinQ_Module.md:91`, `docs/development/QinQ_Module.md:180`).
+- QinQ untagged/priority-tag provisioning is opt-in via profile (`untagged_c_vlan`); without it untagged frames are still dropped. Inner PCP/DEI cannot be preserved across true tag stripping (egress rebuilds VIDs/S with PCP=`ctx->prio & 7`, DEI=0; normal routed/NAT packets keep their wire tags so PCP/DEI survive). Multiple stacked S-tags are not supported (see `docs/spec/en/11-QINQ-MODULE.md`).
 - Egress devmap entry fail-open behavior differs from ingress fail-closed modules: missing `rs_prog_chain[0]` or failed egress tail call returns `XDP_PASS` rather than drop (`bpf/core/egress.bpf.c:138-161`, `sdk/include/rswitch_helpers.h:543-558`).
 - `veth_egress` declares stage `0` and is attached as a standalone XDP program on `veth_voq_out`, so it is outside the ingress/egress tail-call chain and stage-range validation path (`bpf/modules/veth_egress.bpf.c:12-18`, `user/loader/rswitch_loader.c:3892-3899`).
 

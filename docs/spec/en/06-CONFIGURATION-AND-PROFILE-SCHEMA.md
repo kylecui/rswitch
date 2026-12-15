@@ -1,6 +1,6 @@
 # 06. Configuration and Profile Schema (`2.2.0`)
 
-> **Authoritative baseline**: `VERSION = 2.2.0` (`607fb40`)
+> **Authoritative baseline**: `VERSION = 2.2.0` (`f25a15d`)
 > **Source scope**: `user/loader/profile_parser.h`, `user/loader/profile_parser.c`, `user/loader/rswitch_loader.c`, `user/loader/aux_hooks.c`, `etc/profiles/*.yaml`, `etc/profiles/archive/`, `test/unit/test_profile_parser.c`
 >
 > **Single source of truth**: repository source (`file:line`); legacy documents are tracked in `docs/spec/SUPERSEDED_MAP.md`.
@@ -74,7 +74,7 @@ flowchart LR
 | `validate_stage_for_hook` | Loader call | Ingress 10-99 or 200-299; egress 100-199 or 400-499 | `user/loader/rswitch_loader.c:522-543` |
 | `evaluate_module_condition` | Loader call | Empty true; `debug_mode`/`debug`, `stats_enabled`, `ringbuf_enabled`, `mac_learning`, `vlan_enforcement`; unknown warns and returns true | `user/loader/rswitch_loader.c:491-520` |
 | `configure_ports` | Loader map writer | Write `rs_port_config_map` and `rs_ifindex_to_port_map` from ports, port_defaults, or settings fallback | `user/loader/rswitch_loader.c:1681-1878` |
-| `configure_qinq` | Loader map writer | Validate QinQ ports and write config, TPID, and translation maps after qinq module load | `user/loader/rswitch_loader.c:1982-2113` |
+| `configure_qinq` | Loader map writer | Validate QinQ ports and write config, TPID, untagged provisioning, and C/S translation maps after qinq module load; gate 2.3 features on module ABI minor >= 3 | `user/loader/rswitch_loader.c:1906-2190` |
 | `write_module_configs` | Loader map writer | Write module entry `config:` pairs into `rs_module_config_map` | `user/loader/rswitch_loader.c:2132-2182` |
 | `initialize_vlan_map` | Loader map writer | Write explicit `vlans:` membership bitmasks or default VLAN 1 | `user/loader/rswitch_loader.c:2189-2315` |
 | `apply_module_map_pin_namespace` | Loader object hook | Re-pin non-`rs_*`, non-core, non-internal module maps under `/sys/fs/bpf/<ns>/` | `user/loader/rswitch_loader.c:1269-1321` |
@@ -163,14 +163,19 @@ Unknown settings are ignored for forward compatibility (`user/loader/profile_par
 | `c_vlan_range` | string | unset | `"A-B"`, A and B 1..4094, A <= B; sets start/end; invalid sets -1 | `user/loader/profile_parser.c:834-855` |
 | `outer_tpid` | int/hex | 0 (means 0x88A8) | Accepts 0, 0x88A8, 0x9100, 0x9200 decimal or 0x hex; 0x8100 and others rejected | `user/loader/profile_parser.c:804-820`, `user/loader/profile_parser.c:876-900`, `user/loader/rswitch_loader.c:1934-1936` |
 | `c_vlan_translate_in` | string | none | `"from:to,..."`; wire VID to internal VID; per-port only; VIDs 1..4094, from != to, no duplicate from | `user/loader/profile_parser.c:935-1019`, `user/loader/profile_parser.c:1099-1111` |
+| `s_vlan_translate_in` | string | none | `"from:to,..."`; wire S-VLAN to internal S-VLAN (`s_vlan`); per-port only; kind=S; entry `to` must equal port `s_vlan` | `user/loader/profile_parser.c:962-1019`, `user/loader/rswitch_loader.c:1970-1995` |
+| `s_vlan_translate_out` | string | none | Same syntax; internal S-VLAN to wire S-VLAN; per-port only; kind=S; entry `from` must equal port `s_vlan` | `user/loader/profile_parser.c:962-1019`, `user/loader/rswitch_loader.c:1970-1995` |
+| `untagged_c_vlan` | int | 0 (disabled) | Accepts 0 or 1..4094 in `ports:` and `port_defaults:`; when non-zero must fall within `c_vlan_start..c_vlan_end`; enables Case U auto-provisioning via `rs_qinq_untag_map` | `user/loader/profile_parser.c:881-903`, `user/loader/rswitch_loader.c:1906-1919` |
+| `untagged_pcp` | int | 0 | 0..7; inner C-tag PCP assigned to untagged (non-priority-tag) frames | `user/loader/profile_parser.c:881-903`, `user/loader/rswitch_loader.c:2047-2056` |
+| `untagged_dei` | int | 0 | 0 or 1; inner C-tag DEI assigned to untagged frames | `user/loader/profile_parser.c:881-903`, `user/loader/rswitch_loader.c:2047-2056` |
 | `c_vlan_translate_out` | string | none | Same syntax; internal VID to wire VID; per-port only | `user/loader/profile_parser.c:935-1019`, `user/loader/profile_parser.c:1182-1186` |
 | `allowed_vlans` | int list | empty | `[...]` or comma list; count capped at 128; entries via `atoi`, no validation | `user/loader/profile_parser.c:744-767`, `user/loader/profile_parser.c:1088-1094` |
 | `mac_learning` | bool | 1 | Per-port override | `user/loader/profile_parser.c:1043`, `user/loader/profile_parser.c:1095-1096` |
 | `default_priority` | int | 0 | `atoi`; QoS priority, no parser range check | `user/loader/profile_parser.c:1097-1098` |
 
-`port_defaults:` supports the same fields as `ports:` except `c_vlan_translate_in` and `c_vlan_translate_out`, which return `-EINVAL` under `port_defaults:` (`user/loader/profile_parser.c:1123-1198`). Both `ports:` and `port_defaults:` accept `outer_tpid` (`user/loader/profile_parser.c:828-903`). Ordering inside a mapping still matters for scalar collisions: `c_vlan_range` and explicit `c_vlan_start`/`c_vlan_end` overwrite each other in file order (`user/loader/profile_parser.c:834-874`). The parser does not copy `port_defaults` into explicit `ports:` entries at parse time (`test/unit/test_profile_parser.c:577-602`), and the loader does not apply `port_defaults` to unlisted `--ifaces` interfaces when any `ports:` entry exists (`user/loader/rswitch_loader.c:1693-1766`).
+`port_defaults:` supports the same fields as `ports:` except `c_vlan_translate_in`, `c_vlan_translate_out`, `s_vlan_translate_in`, and `s_vlan_translate_out`, which return `-EINVAL` under `port_defaults:` (`user/loader/profile_parser.c:1123-1198`). Both `ports:` and `port_defaults:` accept `outer_tpid`, `untagged_c_vlan`, `untagged_pcp`, and `untagged_dei` (`user/loader/profile_parser.c:828-903`). Ordering inside a mapping still matters for scalar collisions: `c_vlan_range` and explicit `c_vlan_start`/`c_vlan_end` overwrite each other in file order (`user/loader/profile_parser.c:834-874`). The parser does not copy `port_defaults` into explicit `ports:` entries at parse time (`test/unit/test_profile_parser.c:577-602`), and the loader does not apply `port_defaults` to unlisted `--ifaces` interfaces when any `ports:` entry exists (`user/loader/rswitch_loader.c:1693-1766`).
 
-QinQ behavior: `c_vlan_translate_in` maps the received (wire) C-VLAN to the internal C-VLAN used by `qinq`; `c_vlan_translate_out` maps the internal C-VLAN to the wire C-VLAN used by `egress_qinq` (`user/loader/profile_parser.h:160-171`, `user/loader/rswitch_loader.c:1948-1970`). The parser enforces VIDs 1..4094, `from != to`, unique `from` per port and direction, a per-profile cap of `RS_MAX_PROFILE_XLATES` (2048), and rejects any translation key line longer than 1023 characters rather than truncating it (`user/loader/profile_parser.c:917-921`, `user/loader/profile_parser.c:943-947`, `user/loader/profile_parser.c:989-1011`, `user/loader/profile_parser.c:1046-1048`). Translation entries on a port whose `vlan_mode` is not `qinq` trigger a loader warning and are ignored (`user/loader/rswitch_loader.c:2000-2004`). The loader requires the `qinq` module's config, TPID, and (when entries exist) translation maps to be pinned, failing otherwise (`user/loader/rswitch_loader.c:2020-2051`). Note that `qos_config:` nested under `port_defaults:` in shipped profiles is ignored by the parser (`etc/profiles/l3-full.yaml:59-67`, `user/loader/profile_parser.c:1188-1191`).
+QinQ behavior: `c_vlan_translate_in` maps the received (wire) C-VLAN to the internal C-VLAN used by `qinq`; `c_vlan_translate_out` maps the internal C-VLAN to the wire C-VLAN used by `egress_qinq`. `s_vlan_translate_in` maps the received (wire) S-VLAN to the canonical internal `s_vlan`, and `s_vlan_translate_out` maps `s_vlan` to the wire S-VLAN; no entry means identity. `untagged_c_vlan` opts a port into Case U provisioning (untagged and priority-tag VID 0 frames); the configured wire C-VLAN must be inside `c_vlan_start..c_vlan_end`, is translated wire to internal, and is checked for membership on the internal VID. The loader writes `rs_qinq_config_map`, `rs_qinq_tpid_map`, `rs_qinq_xlate_map` (kind C/S), and `rs_qinq_untag_map` (`user/loader/rswitch_loader.c:1906-2190`). The parser enforces VIDs 1..4094, `from != to`, unique `(port, dir, kind, from)`, a per-profile cap of `RS_MAX_PROFILE_XLATES` (2048), and rejects any translation key line longer than 1023 characters rather than truncating it (`user/loader/profile_parser.c:917-1011`, `user/loader/profile_parser.c:1046-1048`). Translation entries on a port whose `vlan_mode` is not `qinq` trigger a loader warning and are ignored (`user/loader/rswitch_loader.c:2000-2004`). The loader validates S translation endpoints (ingress `to == s_vlan`, egress `from == s_vlan`) and gates untagged/S-translation profiles on `qinq`/`egress_qinq` module ABI minor >= 3.
 
 ### 5.5 VLAN definitions
 
@@ -269,6 +274,12 @@ ports:                                # any entry here bypasses port_defaults
     c_vlan_range: "10-199"
     outer_tpid: 0x9100
     c_vlan_translate_in: "10:100, 11:101"
+    # outer TPID / S-VLAN translation / untagged provisioning (ABI 2.3)
+    # s_vlan_translate_in:  "500:300"
+    # s_vlan_translate_out: "300:500"
+    # untagged_c_vlan: 10
+    # untagged_pcp: 0
+    # untagged_dei: 0
     c_vlan_translate_out: "100:10, 101:11"
     mac_learning: true
   - interface: ens35
@@ -319,7 +330,7 @@ dhcp_snooping:
 | Malformed translation, self-map, duplicate, under `port_defaults`, or line over 1023 chars | Parse | `-EINVAL` | `user/loader/profile_parser.c:943-1007`, `user/loader/profile_parser.c:1182-1186` |
 | More than 2048 translations | Parse | `-E2BIG` | `user/loader/profile_parser.c:917-921` |
 | Stage override outside hook range or stage conflict / dependency missing or cycle | Discovery / validation | Loader fails and exits 1 | `user/loader/rswitch_loader.c:522-543`, `user/loader/rswitch_loader.c:624-637`, `user/loader/rswitch_loader.c:743-789`, `user/loader/rswitch_loader.c:4151-4154` |
-| QinQ port invalid `s_vlan`/C range or missing qinq maps | QinQ config | `configure_qinq` returns -1, loader exits 1 | `user/loader/rswitch_loader.c:1881-1902`, `user/loader/rswitch_loader.c:2020-2051`, `user/loader/rswitch_loader.c:4214-4217` |
+| QinQ port invalid `s_vlan`/C range, untagged config, S translation endpoint, or missing qinq maps | QinQ config | `configure_qinq` returns -1, loader exits 1 | `user/loader/rswitch_loader.c:1881-1919`, `user/loader/rswitch_loader.c:2018-2190`, `user/loader/rswitch_loader.c:4214-4217` |
 | Named port interface absent | Port/QinQ config | Warning and skip, nonfatal | `user/loader/rswitch_loader.c:1698-1703`, `user/loader/rswitch_loader.c:2085-2089` |
 | Aux hook open/load/attach failure; management veth or VOQd start failure | Post-attach | Warning, continue with remaining hooks or fast path | `user/loader/aux_hooks.c:125-176`, `user/loader/rswitch_loader.c:4259-4271` |
 
@@ -340,10 +351,10 @@ dhcp_snooping:
 | port_defaults defaults, VLAN mode enum, DHCP snooping | Unit | `test/unit/test_profile_parser.c:248-261`, `test/unit/test_profile_parser.c:319-354` | Struct defaults and parsed fields match |
 | QinQ outer_tpid accepted/rejected paths and per-port isolation | Unit | `test/unit/test_profile_parser.c:480-602` | 0/0x88A8/0x9100/0x9200 accepted; 0x8100/garbage rejected; default TPID not copied into ports |
 | C-VLAN translation lists, quoting, rejection paths, long lines, rollback | Unit | `test/unit/test_profile_parser.c:607-935` | Valid lists parsed; malformed/self/duplicate/port_defaults rejected; >1023 line rejected; dropped item rolls back xlates |
-| Suite result as of 2.2 | Unit | `./build/test_profile_parser` | 25/25 tests passed |
+| Suite result as of 2.3 | Unit | `./build/test_profile_parser` | 39/39 tests passed |
 | Profile shape check and loader profile availability | Integration shell | `test/integration/test_profiles.sh`, `test/integration/test_loader.sh:80-85` | Heuristic checks only; does not run parser; loader tests require root and build |
 
-The unit test file currently covers 25 cases total; it does not contain cases for `extends` merging, `aux_xdp_hooks`, module mapping fields (`stage`, `optional`, `condition`, `config`), `map_pin_namespace`, `management`, `voqd_config`, or `vlans:` parsing, despite documentation claims of broader coverage (`test/unit/test_profile_parser.c:986-1010`). See planned `docs/spec/09-TESTING-AND-VERIFICATION.md` for the full test matrix.
+The unit test file currently covers 39 cases, including QinQ `outer_tpid`, C/S translation lists, and `untagged_c_vlan`/`pcp`/`dei` parsing; it does not contain cases for `extends` merging, `aux_xdp_hooks`, module mapping fields (`stage`, `optional`, `condition`, `config`), `map_pin_namespace`, `management`, `voqd_config`, or `vlans:` parsing (`test/unit/test_profile_parser.c`). See `docs/spec/en/09-TESTING-AND-VERIFICATION.md` for the full test matrix.
 
 ## 9. Known Limitations
 
@@ -367,7 +378,7 @@ The unit test file currently covers 25 cases total; it does not contain cases fo
 | `Scenario_Profiles.md:86` lists `qinq`/`egress_qinq` in `all.yaml`; `SUPERSEDED_MAP.md:53` and `Documentation_Index.md:33` claim 5 or 18 profiles | `all.yaml` lists neither; tree has 6 active profiles and 21 archived files | `etc/profiles/all.yaml:17-32`, `etc/profiles/*.yaml`, `etc/profiles/archive/` |
 | `Intent_Engine.md:135-137` and `policy_verify.py:93-121` describe generated profiles with `modules`, `egress_modules`, `config` | Parser uses `ingress`/`egress`; top-level `modules` and `config` are ignored; per-module config is under an entry's `config:` mapping | `user/loader/profile_parser.c:550-656`, `user/loader/profile_parser.c:1744-1802` |
 | `Module_Developer_Guide.md:108` says stage overrides unsupported; `platform-backlog.md:30-115` marks stage/optional/config/extends unfinished | Parser and loader implement all four | `user/loader/profile_parser.c:550-656`, `user/loader/profile_parser.c:222-496`, `user/loader/rswitch_loader.c:601-627` |
-| `QinQ_Module.md:89`, `180` and `product-backlog.md:19-21` still list TPID/translation tests or implementation as missing | ABI 2.2 parser/loader prints and tests cover `outer_tpid`, translations, and PCP/DEI (`607fb40`) | `test/unit/test_profile_parser.c:480-964`, `user/loader/rswitch_loader.c:1930-1973` |
+| `QinQ_Module.md` and `product-backlog.md` legacy wording may still describe pre-2.3 gaps | ABI 2.3 parser/loader prints and tests cover `outer_tpid`, C/S translations, untagged provisioning, and PCP/DEI (`f25a15d`) | `test/unit/test_profile_parser.c`, `user/loader/rswitch_loader.c:1906-2190` |
 
 ## 10. References
 

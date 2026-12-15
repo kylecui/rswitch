@@ -1,9 +1,9 @@
 # 03. ABI and Module Interface (`2.2.0`)
 
-> **Authoritative baseline**: `VERSION = 2.2.0` (`607fb40`)
+> **Authoritative baseline**: `VERSION = 2.2.0` (`f25a15d`)
 > **Source scope**: `sdk/include/rswitch_abi.h`, `sdk/include/rswitch_qinq_uapi.h`, `sdk/include/rswitch_module.h`, `sdk/include/rswitch_helpers.h`, `sdk/include/rswitch_maps.h`, `sdk/include/map_defs.h`, `sdk/include/rswitch_obs.h`, `bpf/core/dispatcher.bpf.c`, `bpf/modules/qinq.bpf.c`, `bpf/modules/egress_qinq.bpf.c`, `bpf/modules/qinq_map.h`, `user/loader/rswitch_loader.c`, `user/reload/hot_reload.c`, `sdk/Makefile.module`, `Makefile`
 >
-> **Single source of truth**: `sdk/include/rswitch_abi.h` for ABI 2.2 types and constants; `sdk/include/rswitch_qinq_uapi.h` for QinQ UAPI types; `/sys/fs/bpf/rs_meta` for runtime ABI and capability discovery
+> **Single source of truth**: `sdk/include/rswitch_abi.h` for ABI 2.3 types and constants; `sdk/include/rswitch_qinq_uapi.h` for QinQ UAPI types; `/sys/fs/bpf/rs_meta` for runtime ABI and capability discovery
 
 ---
 
@@ -11,7 +11,7 @@
 
 ## 1. Overview
 
-rSwitch modules are compiled eBPF objects that declare themselves in `.rodata.mod` with `RS_DECLARE_MODULE`, share one per-CPU `struct rs_ctx` through `rs_ctx_map`, and hand packets to the next stage through BPF tail calls. This document defines the ABI 2.2 version contract, the load-time negotiation rules, the `rs_ctx` and `rs_layers` layouts, module metadata, hook and stage ranges, capability flags, shared versus module-owned maps, QinQ UAPI types, SDK packaging, and upgrade rules. ABI 2.2 is an additive minor bump over 2.1: struct sizes and offsets are unchanged, `rs_ctx.reserved[16]` keeps its 2.1 partition, and three QinQ capability bits plus `rswitch_qinq_uapi.h` are added.
+rSwitch modules are compiled eBPF objects that declare themselves in `.rodata.mod` with `RS_DECLARE_MODULE`, share one per-CPU `struct rs_ctx` through `rs_ctx_map`, and hand packets to the next stage through BPF tail calls. This document defines the ABI 2.3 version contract, the load-time negotiation rules, the `rs_ctx` and `rs_layers` layouts, module metadata, hook and stage ranges, capability flags, shared versus module-owned maps, QinQ UAPI types, SDK packaging, and upgrade rules. ABI 2.3 is an additive minor bump over 2.2: struct sizes and offsets are unchanged, `rs_ctx.reserved[16]` keeps its 2.1 partition, and capability bits 9-11 plus the `rs_qinq_untag_map` and `kind=S` QinQ UAPI additions are introduced; ABI 2.2 (over 2.1) added bits 6-8 and `rswitch_qinq_uapi.h`.
 
 ## 2. Architecture
 
@@ -32,7 +32,7 @@ flowchart LR
 
 | Interface / rule | Direction | Contract | Evidence |
 |---|---|---|---|
-| `RS_ABI_VERSION` encoding | Compile | `((MAJOR << 16) \| MINOR)`; MAJOR 2, MINOR 2 gives `0x00020002` | `sdk/include/rswitch_abi.h:56-64` |
+| `RS_ABI_VERSION` encoding | Compile | `((MAJOR << 16) \| MINOR)`; MAJOR 2, MINOR 3 gives `0x00020003` | `sdk/include/rswitch_abi.h:56-64` |
 | Semantic versioning | Contract | MAJOR breaks structure layout, offsets, or stable type semantics; MINOR adds fields through `reserved[]`, new flags, capability bits, error/drop values, or new types and maps; there is no encoded PATCH component | `sdk/include/rswitch_abi.h:56-64`, `docs/development/ABI_POLICY.md:10-17`, `sdk/include/rswitch_abi.h:73-74` |
 | Loader major rule | Load | `mod_major != plat_major` is rejected | `user/loader/rswitch_loader.c:383-388` |
 | Loader minor rule | Load | `mod_minor > plat_minor` is rejected; `mod_minor < plat_minor` is accepted with a DEBUG note | `user/loader/rswitch_loader.c:390-399` |
@@ -40,16 +40,17 @@ flowchart LR
 | Rejection handling | Load | A rejected module referenced by the profile, or `egress_final`, or any module in profile-less mode aborts discovery; unreferenced stale objects are ignored with a WARN | `user/loader/rswitch_loader.c:680-697` |
 | Hot-reload check | Reload | Duplicate major and minor rules are enforced before swapping a module | `user/reload/hot_reload.c:199-224` |
 
-ABI 2.2 negotiation matrix (qualitative, derived from `user/loader/rswitch_loader.c:370-401`):
+ABI 2.3 negotiation matrix (qualitative, derived from `user/loader/rswitch_loader.c:370-401`):
 
 | Module ABI | Platform ABI | Result |
 |---|---|---|
-| 1.0 | 2.2 | REJECT (major mismatch) |
-| 2.0 | 2.2 | ACCEPT (older minor, DEBUG note) |
-| 2.1 | 2.2 | ACCEPT (older minor, DEBUG note) |
-| 2.2 | 2.2 | ACCEPT |
-| 2.2 | 2.1 | REJECT (newer minor than platform) |
-| 3.0 | 2.2 | REJECT (major mismatch) |
+| 1.0 | 2.3 | REJECT (major mismatch) |
+| 2.0 | 2.3 | ACCEPT (older minor, DEBUG note) |
+| 2.1 | 2.3 | ACCEPT (older minor, DEBUG note) |
+| 2.2 | 2.3 | ACCEPT (older minor, DEBUG note) |
+| 2.3 | 2.3 | ACCEPT |
+| 2.3 | 2.2 | REJECT (module requires newer minor) |
+| 3.0 | 2.3 | REJECT (major mismatch) |
 
 Stability annotations and contract tiers:
 
@@ -116,7 +117,7 @@ Drop and observability helper interfaces:
 | Core flat pin names | Core `rs_*` maps are pinned flat under `/sys/fs/bpf/`; loader reads `/sys/fs/bpf/rs_ctx_map`, `rs_progs`, `rs_prog_chain`, `rs_port_config_map`, `rs_stats_map`, `rs_event_bus`, and other core `rs_*` names | `sdk/include/rswitch_helpers.h:165`, `user/loader/rswitch_loader.c:1020-1061` |
 | Namespaced module maps | When `--pin-namespace` or `settings.map_pin_namespace` is set, non-`rs_*` module maps pin under `/sys/fs/bpf/<namespace>/`; `rs_*` maps and dispatcher maps stay flat | `user/loader/rswitch_loader.c:1269-1321`, `user/loader/rswitch_loader.c:1195-1210` |
 | `RS_MAC_TABLE_OWNER` | Owner module defines `rs_mac_table` and skips the extern plus MAC helpers; other modules receive the extern declaration | `sdk/include/rswitch_maps.h:216-231`, `sdk/include/rswitch_maps.h:349-373` |
-| QinQ shared maps | `qinq` ingress owns `rs_qinq_config_map`, `rs_qinq_tpid_map`, and `rs_qinq_xlate_map`; `egress_qinq` binds to those pinned instances before load and fails if the owner is absent | `bpf/modules/qinq_map.h:11-38`, `user/loader/rswitch_loader.c:1216-1267`, `user/loader/rswitch_loader.c:2018-2051` |
+| QinQ maps | `qinq` ingress owns `rs_qinq_config_map`, `rs_qinq_tpid_map`, `rs_qinq_xlate_map`, and ingress-only `rs_qinq_untag_map`; `egress_qinq` binds the three shared pinned instances before load and fails if the owner is absent | `bpf/modules/qinq_map.h:11-54`, `user/loader/rswitch_loader.c:1216-1267`, `user/loader/rswitch_loader.c:2018-2051` |
 | Legacy map headers | `map_defs.h`, `rswitch_bpf.h`, and `module_abi.h` emit deprecation warnings and forward to current headers | `sdk/include/map_defs.h:12-23`, `sdk/include/rswitch_bpf.h:5-30`, `sdk/include/module_abi.h:14-16` |
 
 QinQ UAPI header summary (full data-path behavior is in document 11):
@@ -128,12 +129,14 @@ QinQ UAPI header summary (full data-path behavior is in document 11):
 | `RS_MAX_QINQ_XLATES` | `8192` | `rs_qinq_xlate_map` max entries | `sdk/include/rswitch_qinq_uapi.h:6`, `bpf/modules/qinq_map.h:32-38` |
 | `struct rs_qinq_tpid_cfg` | 4 bytes: `outer_tpid` u16, `reserved` u16 | `rs_qinq_tpid_map` value keyed by ifindex | `sdk/include/rswitch_qinq_uapi.h:7`, `user/loader/rswitch_loader.c:2030-2039` |
 | `enum rs_qinq_xlate_dir` | ingress 0, egress 1 | Translation direction in `rs_qinq_xlate_map` key | `sdk/include/rswitch_qinq_uapi.h:8`, `bpf/modules/egress_qinq.bpf.c:41-47` |
-| `enum rs_qinq_xlate_kind` | `RS_QINQ_XLATE_C = 0` | Customer VLAN translation kind | `sdk/include/rswitch_qinq_uapi.h:9` |
+| `enum rs_qinq_xlate_kind` | `RS_QINQ_XLATE_C = 0`, `RS_QINQ_XLATE_S = 1` | C-VLAN or S-VLAN translation kind | `sdk/include/rswitch_qinq_uapi.h:9` |
 | `struct rs_qinq_xlate_key` | 8 bytes: ifindex u32, vid u16, dir u8, kind u8 | Translation lookup key | `sdk/include/rswitch_qinq_uapi.h:10` |
 | `struct rs_qinq_xlate_val` | 4 bytes: new_vid u16, reserved u16 | Translation result | `sdk/include/rswitch_qinq_uapi.h:11` |
+| `struct rs_qinq_untag_cfg` | 6 bytes: c_vlan u16, pcp u8, dei u8, reserved u16 | Opt-in untagged/priority-tag provisioning (c_vlan 0 = disabled) | `sdk/include/rswitch_qinq_uapi.h:14` |
+| `rs_qinq_untag_map` | pinned HASH, ifindex -> `struct rs_qinq_untag_cfg` | Ingress-only QinQ map (not bound into `egress_qinq`) | `bpf/modules/qinq_map.h:44-53` |
 
 ## 4. Data Structures
-### 4.1 `struct rs_ctx` and `struct rs_layers` (ABI 2.2)
+### 4.1 `struct rs_ctx` and `struct rs_layers` (ABI 2.3)
 
 `sizeof(struct rs_ctx) == 144`; offsets below were computed from the current header and match the header comments and asserts. Evidence for the struct definition is `sdk/include/rswitch_abi.h:296-333`; reserved accessors are at `sdk/include/rswitch_abi.h:449-465`.
 
@@ -214,9 +217,12 @@ Downstream modules may use `reserved[0..11]` and must not write `reserved[12..15
 | 5 | `0x020` | `RS_CAP_FAILCLOSED_TAILCALL` | `RS_TAIL_CALL_NEXT_OR_DROP` and `RS_TAIL_CALL_EGRESS_OR_DROP` | `sdk/include/rswitch_abi.h:81` |
 | 6 | `0x040` | `RS_CAP_QINQ_TPID` | Per-port QinQ outer TPID via `rs_qinq_tpid_map`, values `0x88A8`, `0x9100`, `0x9200` | `sdk/include/rswitch_abi.h:82` |
 | 7 | `0x080` | `RS_CAP_QINQ_CVID_XLATE` | Per-port QinQ C-VLAN translation in and out via `rs_qinq_xlate_map` | `sdk/include/rswitch_abi.h:83` |
+| 9 | `0x200` | `RS_CAP_QINQ_SVID_XLATE` | Per-port QinQ S-VLAN translation in and out via `rs_qinq_xlate_map` (`kind=S`) | `sdk/include/rswitch_abi.h:85` |
+| 10 | `0x400` | `RS_CAP_QINQ_UNTAG_PROVISION` | Opt-in untagged and priority-tag auto-provisioning via `rs_qinq_untag_map` | `sdk/include/rswitch_abi.h:86` |
+| 11 | `0x800` | `RS_CAP_QINQ_ROUTED_REBUILD` | Egress C+S rebuild from `rs_ctx` when no wire tag remains | `sdk/include/rswitch_abi.h:87` |
 | 8 | `0x100` | `RS_CAP_QINQ_INNER_PCP_DEI` | Egress carries inner C-tag PCP/DEI and received outer DEI | `sdk/include/rswitch_abi.h:84` |
 
-On ABI 2.2 `RS_CAPS_IMPLEMENTED` sets bits 0-8, value `0x1ff`, `sdk/include/rswitch_abi.h:87-96`.
+On ABI 2.3 `RS_CAPS_IMPLEMENTED` sets bits 0-11, value `0xfff`, `sdk/include/rswitch_abi.h:87-96`.
 
 ### 4.3 `struct rs_module_desc` and `struct rs_module_deps`
 
@@ -262,8 +268,8 @@ Module descriptor format is frozen within a major version: offsets, section name
 | `RS_DEFINE_PIPELINE_MAPS` | not defined | Compile definition includes concrete pipeline map definitions through `rswitch_maps.h` when that header was not otherwise included | `sdk/include/rswitch_helpers.h:257-259` |
 | `RS_MAC_TABLE_OWNER` | not defined | Owner module defines `rs_mac_table` and skips extern declaration and MAC helpers | `sdk/include/rswitch_maps.h:216-231`, `sdk/include/rswitch_maps.h:349-373` |
 | `outer_tpid` (profile key) | `0x88A8` / 0 | Decimal or `0x` hex; allowed `0x88A8`, `0x9100`, `0x9200`; 0 or omitted means `0x88A8`; `0x8100` and other values fail parse | `docs/development/QinQ_Module.md:114`, `user/loader/profile_parser.c:817` |
-| `c_vlan_translate_in` / `c_vlan_translate_out` | empty identity | Per-port `ports:` keys only; decimal VIDs 1-4094; `from != to`; no duplicate `from`; at most 2048 entries per profile; stored in `rs_qinq_xlate_map` | `docs/development/QinQ_Module.md:115-120`, `user/loader/profile_parser.c:37-41`, `user/loader/rswitch_loader.c:2007-2011` |
-| `RS_ABI_VERSION_MAJOR` / `MINOR` | 2 / 2 | Compile-time constants embedded by `RS_DECLARE_MODULE` into every module descriptor | `sdk/include/rswitch_abi.h:56-64`, `sdk/include/rswitch_abi.h:161-170` |
+| `c_vlan_translate_in` / `c_vlan_translate_out`, `s_vlan_translate_in` / `s_vlan_translate_out` | empty identity | Per-port `ports:` keys only; decimal VIDs 1-4094; `from != to`; no duplicate `from` per (port, dir, kind); at most 2048 entries per profile; kind C for `c_*`, kind S for `s_*` in `rs_qinq_xlate_map`; S ingress entries must map to port `s_vlan` and S egress entries must map from it | `docs/development/QinQ_Module.md:115-125`, `user/loader/profile_parser.c:37-41`, `user/loader/rswitch_loader.c:1950-2010` |
+| `RS_ABI_VERSION_MAJOR` / `MINOR` | 2 / 3 | Compile-time constants embedded by `RS_DECLARE_MODULE` into every module descriptor | `sdk/include/rswitch_abi.h:56-64`, `sdk/include/rswitch_abi.h:161-170` |
 
 ## 6. Lifecycle and Failure Handling
 ### 6.1 Build and SDK packaging
@@ -304,9 +310,10 @@ Failure behavior summary:
 |---|---|---|---|
 | 1.0 to 2.0 | Major bump; `rs_ctx.reserved` grows from 4 to 16 words (16 to 64 bytes); user stage and event ranges; `RS_FLAG_MAY_REDIRECT`; `RS_DEPENDS_ON`; unified SDK headers | All v1 objects must be recompiled; loader decodes legacy raw `1` as 1.0 and rejects on 2.x; migration guide covers include and header changes | `docs/development/ABI_Migration_v1_to_v2.md:1-50`, `docs/development/ABI_POLICY.md:254-257`, `user/loader/rswitch_loader.c:377-388` |
 | 2.0 to 2.1 | Partitioned `rs_ctx.reserved[16]`: user bytes 0-47 and core bytes 48-63; four core accessors; `RS_DROP_UNHANDLED = 101`; `rs_ctx` layout asserts; `rs_meta` map and load-time negotiation | Struct size and all field offsets unchanged; downstream using low reserved bytes such as `jz_sniff_rn` on bytes 0-7 needs no migration; core metadata writes `reserved[12..15]` | `docs/development/ABI_POLICY.md:255`, `sdk/include/rswitch_abi.h:447-465`, `sdk/include/rswitch_abi.h:336-339`, `docs/development/ABI_POLICY.md:176-186` |
-| 2.1 to 2.2 | Capability bits 6-8 for QinQ TPID, C-VLAN translation, and inner PCP/DEI; `RS_CAPS_IMPLEMENTED = 0x1ff`; new `rswitch_qinq_uapi.h`; additive QinQ maps; core parser recognizes `0x9100` and `0x9200` | No struct layout change, no new reserved allocation, no pad repurposed; absent TPID or translation entries keep pre-2.2 defaults; downstream binding core parse results now see `0x9100` and `0x9200` as VLAN tags on all ports | `docs/development/ABI_POLICY.md:81-89`, `docs/development/ABI_POLICY.md:254`, `sdk/include/rswitch_abi.h:76-96`, `sdk/include/rswitch_qinq_uapi.h:1-12`, `bpf/include/parsing_helpers.h:156-162`, `docs/development/QinQ_Module.md:58` |
+| 2.1 to 2.2 | Capability bits 6-8 for QinQ TPID, C-VLAN translation, and inner PCP/DEI (`RS_CAPS_IMPLEMENTED = 0x1ff`); new `rswitch_qinq_uapi.h`; additive QinQ maps; core parser recognizes `0x9100` and `0x9200` | No struct layout change, no new reserved allocation, no pad repurposed; absent TPID or translation entries keep pre-2.2 defaults; downstream binding core parse results now see `0x9100` and `0x9200` as VLAN tags on all ports | `docs/development/ABI_POLICY.md:81-89`, `sdk/include/rswitch_abi.h:76-96`, `bpf/include/parsing_helpers.h:156-162` |
+| 2.2 to 2.3 | Capability bits 9-11 for QinQ S-VLAN translation, untagged provisioning, and routed/stripped rebuild (`RS_CAPS_IMPLEMENTED = 0xfff`); new `rs_qinq_untag_map`; `RS_QINQ_XLATE_S` kind | No struct layout change, no new reserved allocation, no pad repurposed; absent new config keeps pre-2.3 behavior | `docs/development/ABI_POLICY.md:81-92`, `sdk/include/rswitch_abi.h:76-102`, `sdk/include/rswitch_qinq_uapi.h:1-14` |
 
-Downstream note: `jz_sniff_rn` is a production downstream that binds core parse ABI and uses `rs_ctx` reserved bytes 0-7 for its own state, `sdk/docs/SDK_Quick_Start.md:920-949`, `docs/development/ABI_POLICY.md:180-186`. Since ABI 2.2 the shared `parse_ethhdr_vlan()` parser treats `0x8100`, `0x88A8`, `0x9100`, and `0x9200` as VLAN TPIDs, so such downstream code sees `0x9100` and `0x9200` frames parsed into `layers.vlan_ids`, `layers.vlan_depth`, and shifted L3 offsets, `bpf/include/parsing_helpers.h:156-162`, `bpf/include/rswitch_parsing.h:57`, `docs/development/QinQ_Module.md:58`.
+Downstream note: `jz_sniff_rn` is a production downstream that binds core parse ABI and uses `rs_ctx` reserved bytes 0-7 for its own state, `sdk/docs/SDK_Quick_Start.md:920-949`, `docs/development/ABI_POLICY.md:180-186`. Since ABI 2.3 the shared `parse_ethhdr_vlan()` parser treats `0x8100`, `0x88A8`, `0x9100`, and `0x9200` as VLAN TPIDs, so such downstream code sees `0x9100` and `0x9200` frames parsed into `layers.vlan_ids`, `layers.vlan_depth`, and shifted L3 offsets, `bpf/include/parsing_helpers.h:156-162`, `bpf/include/rswitch_parsing.h:57`, `docs/development/QinQ_Module.md:58`.
 
 ## 7. Observability
 
@@ -326,7 +333,7 @@ Downstream note: `jz_sniff_rn` is a production downstream that binds core parse 
 | Compile-time layout guards | Compile / unit | `make vmlinux && make` includes `rswitch_abi.h` | `rs_abi_meta == 48` and `rs_ctx` reserved asserts compile; any layout break fails the build (`sdk/include/rswitch_abi.h:119`, `sdk/include/rswitch_abi.h:336-339`) |
 | QinQ ingress unit | Unit, `BPF_PROG_TEST_RUN` | `sudo ./build/test_qinq build/bpf/qinq.bpf.o`; `test/unit/run_tests.sh:95` | Ingress default TPID and identity translation paths, drop reasons including `RS_DROP_VLAN_FILTER = 16`, tag push and metadata (`test/unit/test_qinq.c:27`, `docs/development/QinQ_Module.md:78-89`) |
 | `egress_qinq` load and map shape | Unit | `test/unit/test_egress_qinq.c` via `test/unit/run_tests.sh:98-99` | Object loads with `XDP_DEVMAP` type and expected map shapes; tag rewrite not run because `BPF_PROG_TEST_RUN` is unavailable for devmap on the development kernel (`test/unit/test_egress_qinq.c:18-19`, `test/unit/test_egress_qinq.c:118-125`, `docs/development/QinQ_Module.md:91`) |
-| QinQ e2e redirect | Integration, root and veth | `make test-qinq-e2e` | Real devmap redirect tag rewrite; case 3 PCP expectation is outdated relative to ABI 2.2 inner C-tag carry-through (`Makefile:616-618`, `docs/development/QinQ_Module.md:91`) |
+| QinQ e2e redirect | Integration, root and veth | `make test-qinq-e2e` | Real devmap redirect tag rewrite; 36 vectors and 685 assertions cover TPID, C/S translation, PCP/DEI and routed/stripped rebuild (`Makefile:616-618`, `test/integration/run_qinq_e2e.sh`) |
 | ABI negotiation and `rs_meta` publish | Coverage gap | Not covered by unit tests; manual `bpftool map dump pinned /sys/fs/bpf/rs_meta` | Runtime map contents match loader publish fields; no automated regression test exists |
 
 ## 9. Known Limitations
@@ -337,8 +344,8 @@ Downstream note: `jz_sniff_rn` is a production downstream that binds core parse 
 - `sdk/include/rswitch_qinq_uapi.h` has no platform type includes; it requires `vmlinux.h` or `<linux/types.h>` to define `__u16` and `__u32` before inclusion (`sdk/include/rswitch_qinq_uapi.h:1-12`, `bpf/modules/qinq_map.h:6-9`).
 - Legacy docs drift from source: `docs/development/API_Reference_Generated.md:547-551` still reports ABI 1.0; `docs/development/API_Reference.md:99-107` omits `RS_FLAG_MAY_REDIRECT`; `docs/development/API_Reference.md:290-301` lists stale drop values 0-7 and `docs/development/API_Reference.md:564-570` lists only ABI 1; `docs/development/Module_Developer_Guide.md:535` says the pipeline manifest is still being added although `write_pipeline_manifest()` exists at `user/loader/rswitch_loader.c:3305-3445`; `sdk/docs/SDK_Quick_Start.md:339` says ABI v2.0 `0x00020000` and `sdk/docs/SDK_Quick_Start.md:407` describes `reserved[16]` as generic future space rather than the 2.1 partition; `sdk/docs/SDK_Quick_Start.md:11-20` omits `rswitch_qinq_uapi.h` and `rswitch_obs.h`; `sdk/docs/Module_Development_Spec.md:75-81` prescribes legacy relative includes and `sdk/docs/Module_Development_Spec.md:143-148` omits `RS_FLAG_NEED_VLAN_INFO`.
 - Legacy version macros in the compatibility header still report 1.0.0 (`sdk/include/rswitch_common.h:50-52`); the ABI version in `rswitch_abi.h` is authoritative. `make install-sdk` defaults `RSWITCH_VERSION` to `2.0.0` for the pkg-config version unless overridden (`Makefile:738`).
-- No unit tests cover ABI negotiation rejection paths, host `rs_meta` publication, or non-default QinQ TPID, translation, and inner PCP/DEI behavior; QinQ gaps and the outdated e2e case 3 expectation are tracked in `docs/development/QinQ_Module.md:91` and `docs/development/QinQ_Module.md:173-182`.
-- QinQ ingress does not auto-provision untagged customer frames, S-VLAN is not table-driven, and translation entries are not validated against VLAN membership at parse time; see `docs/development/QinQ_Module.md:173-182` and document 11.
+- Unit tests do not cover ABI negotiation rejection paths or host `rs_meta` publication; egress devmap `BPF_PROG_TEST_RUN` is unsupported on some kernels and is covered by the isolated-netns e2e redirect test instead.
+- QinQ untagged provisioning is opt-in; inner PCP/DEI are not preserved across true tag stripping (see document 11); translation endpoints are validated by the loader (S ingress maps to `s_vlan`, S egress maps from `s_vlan`).
 
 ## 10. References
 

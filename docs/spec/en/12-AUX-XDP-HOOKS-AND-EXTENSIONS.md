@@ -1,6 +1,6 @@
 # 12. Auxiliary XDP Hooks and Extensions (`2.2.0`)
 
-> **Authoritative baseline**: `VERSION = 2.2.0` (`607fb40`)
+> **Authoritative baseline**: `VERSION = 2.2.0` (`f25a15d`)
 > **Source scope**: `user/loader/aux_hooks.c`, `user/loader/aux_hooks.h`, `user/loader/profile_parser.h`, `user/loader/profile_parser.c`, `user/loader/rswitch_loader.c`, `user/ctl/rswitchctl.c`, `user/registry/registry.c`, `user/registry/registry.h`, `user/mgmt/mgmtd.c`, `user/events/event_consumer.c`, `user/agent/agent.c`, `user/controller/controller.c`, `user/controller/controller.h`, `sdk/include/rswitch_abi.h`, `sdk/include/rswitch_helpers.h`, `sdk/Makefile.module`, `sdk/templates/*.bpf.c`, `docs/development/Aux_XDP_Hooks.md`, `docs/development/Distributed_State_Sync.md`, `docs/development/QinQ_Module.md`, `docs/backlog/ecosystem-backlog.md`, `docs/marketplace/*`, `test/unit/test_profile_parser.c`, `test/integration/test_profiles.sh`
 >
 > **Single source of truth**: repository source (`file:line`); legacy coverage is tracked in `docs/spec/SUPERSEDED_MAP.md`.
@@ -62,7 +62,7 @@ flowchart LR
 | Map pin namespace | Auxiliary objects are opened with `bpf_object__open_file(path, NULL)` and loaded without namespace pin paths | `user/loader/aux_hooks.c:139-146`, `user/loader/rswitch_loader.c:1269-1321` |
 | Teardown | Cleanup runs `detach_xdp()`, then `rs_aux_hooks_teardown()`, then manifest removal | `user/loader/rswitch_loader.c:3861-3865` |
 | Hot reload | Auxiliary hooks are applied only at startup; `hot_reload` has no aux hook path | `user/loader/rswitch_loader.c:4255-4257` |
-| Capability advertisement | `RS_CAP_AUX_XDP_HOOKS` is bit 3 of `RS_CAPS_IMPLEMENTED` (`0x1ff`) | `sdk/include/rswitch_abi.h:79`, `sdk/include/rswitch_abi.h:87-96`, `user/loader/rswitch_loader.c:993-1008` |
+| Capability advertisement | `RS_CAP_AUX_XDP_HOOKS` is bit 3 of `RS_CAPS_IMPLEMENTED` (`0xfff`) | `sdk/include/rswitch_abi.h:79`, `sdk/include/rswitch_abi.h:87-96`, `user/loader/rswitch_loader.c:993-1008` |
 
 ## 3. Interfaces
 
@@ -210,7 +210,7 @@ Extension-related observability is implemented separately from auxiliary hooks. 
 
 | Test | Scope | Command / location | Expected result |
 |---|---|---|---|
-| `test_profile_parser` | Unit, userspace | `./build/test_profile_parser`; `test/unit/test_profile_parser.c:986-1014` | Runs 25 cases covering defaults, profiles, VLAN modes, DHCP snooping, TPID, translation, and `l2-qinq`; no case parses `aux_xdp_hooks`, `extends`, optional modules, or module `config:` |
+| `test_profile_parser` | Unit, userspace | `./build/test_profile_parser`; `test/unit/test_profile_parser.c:986-1014` | Runs 39 cases covering defaults, profiles, VLAN modes, DHCP snooping, QinQ TPID/C-S translation/untagged keys, and `l2-qinq`; no case parses `aux_xdp_hooks`, `extends`, optional modules, or module `config:` |
 | `test/integration/test_profiles.sh` | Integration, static profile checks | `bash test/integration/test_profiles.sh`; run by `test/integration/run_all.sh:28` | Requires root and build (`test/integration/test_profiles.sh:8-9`); validates shipped profile structure; no shipped profile contains `aux_xdp_hooks` |
 | Aux hook parser and inheritance | Missing unit coverage | No test file references `aux_xdp_hooks` or `rs_aux_hooks_*` | Gap: parser, 32-entry cap, field truncation, invalid mode/boolean rejection, and `extends` copy/replace behavior are untested |
 | Aux hook attach and teardown | Missing integration coverage | No test exercises `rs_aux_hooks_apply()` or `rs_aux_hooks_teardown()` | Gap: native/generic/auto fallback, queried mode, offload command, per-hook failure isolation, reverse detach order, and untouched-interface behavior are untested |
@@ -231,7 +231,7 @@ The verified test gap matches the cross-spec test inventory: `test_profile_parse
 - **No test coverage.** No unit or integration test exercises auxiliary hook parsing, attach, fallback, offload, or teardown paths (`test/unit/test_profile_parser.c:986-1014`, `docs/spec/en/09-TESTING-AND-VERIFICATION.md:211`).
 - **Scaffolding stage bug.** `rswitchctl new-module` rejects stages outside 10-99 (ingress) and 100-199 (egress), which excludes the ABI user stage ranges 200-299 and 400-499; the SDK Quick Start example with `--stage 210` cannot run (`user/ctl/rswitchctl.c:1539-1546`, `sdk/include/rswitch_abi.h:219-223`, `sdk/docs/SDK_Quick_Start.md:260`).
 - **Packaging and registry are local.** `.rsmod` is a tar archive with format version 1, `module.bpf.o`, `metadata.json`, and optional `README.md`; install validates ABI major/minor but not signatures, and registry index/install/publish use local directories only (`user/ctl/rswitchctl.c:48`, `user/ctl/rswitchctl.c:696-760`, `user/registry/registry.c:21-22`, `user/registry/registry.c:507-590`, `user/registry/registry.c:793-830`). `REGISTRY_DEFAULT_URL` is declared but never used (`user/registry/registry.h:5`).
-- **Marketplace is a static catalog.** `docs/marketplace/` is an HTML page that fetches `modules.json`; the catalog has 23 entries and all list `abi_version` `1.0` (first entry shown at `docs/marketplace/modules.json:1-18`), so it lags ABI 2.2 and does not include QinQ modules or auxiliary hook metadata (`docs/marketplace/README.md:1-9`, `docs/marketplace/index.html:188-200`).
+- **Marketplace is a static catalog.** `docs/marketplace/` is an HTML page that fetches `modules.json`; the catalog has 23 entries and all list `abi_version` `1.0` (first entry shown at `docs/marketplace/modules.json:1-18`), so it lags ABI 2.3 and does not include QinQ modules or auxiliary hook metadata (`docs/marketplace/README.md:1-9`, `docs/marketplace/index.html:188-200`).
 - **No plugin framework.** There is no plugin API, plugin directory, or plugin loader in the tree; extensibility is SDK modules, profiles, management REST/CLI, event bus consumers, and auxiliary hooks.
 - **Controller and agent are a prototype.** They use plaintext TCP on port 9418 with a fixed 4-byte header and message types 1 to 8; gRPC/TLS is not implemented. The agent writes pushed config and profile payloads to `/var/lib/rswitch/agent/pushed_config.yaml` and `pushed_profile.yaml` and does not apply them or restart the loader; the controller handles `MSG_CONFIG_PUSH` from agents but has no handler for `MSG_PROFILE_PUSH` (`user/controller/controller.h:7-19`, `user/controller/controller.c:372-500`, `user/agent/agent.c:31-32`, `user/agent/agent.c:369-378`).
 - **Distributed state sync is not implemented.** Only `docs/development/Distributed_State_Sync.md` exists; the controller protocol has no state update or vector clock messages, and no source file implements MAC, route, ACL, or conntrack sync (`docs/development/Distributed_State_Sync.md:3`, `user/controller/controller.h:12-19`).

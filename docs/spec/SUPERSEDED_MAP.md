@@ -1,8 +1,8 @@
 # Superseded Documents Map / 历史文档取代映射（`2.2.0`）
 
-> **Authoritative baseline**: `VERSION = 2.2.0` | Git HEAD `607fb40`
+> **Authoritative baseline**: `VERSION = 2.2.0` | Git HEAD `f25a15d`
 >
-> **权威基线**：`VERSION = 2.2.0` | Git HEAD `607fb40`
+> **权威基线**：`VERSION = 2.2.0` | Git HEAD `f25a15d`
 >
 > **Purpose / 用途**: Track legacy documents that the new specification suite will supersede so "Superseded by" banners can be added later. Existing docs are not modified by this scaffold.
 >
@@ -14,10 +14,10 @@
 
 | Legacy document（既有文档） | Superseded by（取代文档） | Staleness / drift to fix (EN) | 需修复的过时内容（中文） |
 |---|---|---|---|
-| [development/Platform_Architecture.md](../development/Platform_Architecture.md) | [01], [02] | Claims ABI v1.0 (`RS_ABI_VERSION = 0x00010000`) and "27 BPF modules total"; current tree is ABI v2.2 with a different module set. Replace with current architecture and module inventory. | 仍声称 ABI v1.0（`RS_ABI_VERSION = 0x00010000`）与“27 BPF modules total”；当前源码树为 ABI v2.2，模块集合已变化。新规范按当前源码重写架构与模块清单。 |
+| [development/Platform_Architecture.md](../development/Platform_Architecture.md) | [01], [02] | Claims ABI v1.0 (`RS_ABI_VERSION = 0x00010000`) and "27 BPF modules total"; current tree is ABI v2.3 with a different module set. Replace with current architecture and module inventory. | 仍声称 ABI v1.0（`RS_ABI_VERSION = 0x00010000`）与“27 BPF modules total”；当前源码树为 ABI v2.3，模块集合已变化。新规范按当前源码重写架构与模块清单。 |
 | [development/Architecture.md](../development/Architecture.md) | [01], [02] | Legacy single-pipeline narrative; reconcile stage ranges, ABI version, and module list with the current dual-pipeline source. | 旧版单流水线叙述；需按当前双流水线源码校正 Stage 范围、ABI 版本与模块清单。 |
 | [concepts/Reconfigurable_Architecture.md](../concepts/Reconfigurable_Architecture.md) | [01], [02] | Conceptual reconfigurability description predates current hot-reload, stage, and profile mechanics; verify against loader and pipeline source. | 可重构性概念描述早于当前热重载、Stage 与 Profile 机制；需对照 loader 与流水线源码核验。 |
-| [development/ABI_POLICY.md](../development/ABI_POLICY.md) | [03] | Reconcile with ABI v2.2 (reserved partition, `RS_DROP_UNHANDLED`, `rs_meta`, QinQ capability bits) and current capability flags. | 需与 ABI v2.2（reserved 分区、`RS_DROP_UNHANDLED`、`rs_meta`、QinQ 能力位）及当前能力标志对齐。 |
+| [development/ABI_POLICY.md](../development/ABI_POLICY.md) | [03] | Reconcile with ABI v2.3 (reserved partition, `RS_DROP_UNHANDLED`, `rs_meta`, QinQ capability bits) and current capability flags. | 需与 ABI v2.3（reserved 分区、`RS_DROP_UNHANDLED`、`rs_meta`、QinQ 能力位）及当前能力标志对齐。 |
 | [development/API_Reference.md](../development/API_Reference.md) | [03] | Consolidate macros, structs, maps, and helpers into a code-verified ABI reference; verify v2.1 fields and version macros. | 将宏、结构体、Map 与 helper 合并为源码核验后的 ABI 参考，核验 v2.1 字段与版本宏。 |
 | [development/API_Reference_Generated.md](../development/API_Reference_Generated.md) | [03] | Generated reference still states ABI 1.0 (`RS_ABI_VERSION_MAJOR: 1`); regenerate or replace with current ABI v2.x definitions. | 生成文档仍写 ABI 1.0（`RS_ABI_VERSION_MAJOR: 1`）；需按当前 ABI v2.x 重新生成或替换。 |
 | [development/Module_Developer_Guide.md](../development/Module_Developer_Guide.md) | [03], [05] | Says the runtime pipeline manifest is "being added" (issue #29); it is implemented at `/run/rswitch/pipeline_manifest.json`. Update module and stage references. | 仍称运行时 pipeline manifest “being added”（issue #29）；当前已实现 `/run/rswitch/pipeline_manifest.json`。同时更新模块与 Stage 引用。 |

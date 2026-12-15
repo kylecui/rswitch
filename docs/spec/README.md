@@ -1,8 +1,8 @@
 # rSwitch Technical Specification Suite（`2.2.0`）
 
-> **Authoritative baseline**: `VERSION = 2.2.0` | Git HEAD `607fb40`
+> **Authoritative baseline**: `VERSION = 2.2.0` | Git HEAD `f25a15d`
 >
-> **权威基线**：`VERSION = 2.2.0` | Git HEAD `607fb40`
+> **权威基线**：`VERSION = 2.2.0` | Git HEAD `f25a15d`
 >
 > **Code-First SSOT / 源码优先唯一数据源**：The repository source is the only authority. This specification suite is curated from the current tree; when legacy documents conflict with source, the cited `file:line` evidence in this suite wins. Legacy coverage is tracked in [SUPERSEDED_MAP.md](SUPERSEDED_MAP.md).
 >
@@ -25,9 +25,9 @@ Both trees share the same document numbers, section structure, tables, Mermaid d
 
 ## 2. Document Suite Index / 文档体系目录
 
-All 12 content documents are **Available / 已就绪** against the `2.2.0` baseline (`607fb40`). Legacy documents listed in [SUPERSEDED_MAP.md](SUPERSEDED_MAP.md) now carry a Superseded marker.
+All 12 content documents are **Available / 已就绪** against the `2.2.0` baseline (`f25a15d`). Legacy documents listed in [SUPERSEDED_MAP.md](SUPERSEDED_MAP.md) now carry a Superseded marker.
 
-12 篇正文文档均已 **Available / 已就绪**，基线为 `2.2.0`（`607fb40`）。[SUPERSEDED_MAP.md](SUPERSEDED_MAP.md) 中列出的历史文档已标注 Superseded 标记。
+12 篇正文文档均已 **Available / 已就绪**，基线为 `2.2.0`（`f25a15d`）。[SUPERSEDED_MAP.md](SUPERSEDED_MAP.md) 中列出的历史文档已标注 Superseded 标记。
 
 | # | English title | 中文标题 | Documents / 文档 | Purpose / 用途 | State / 状态 |
 |---|---|---|---|---|---|

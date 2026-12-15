@@ -1,6 +1,6 @@
 # 09. 测试与验证（`2.2.0`）
 
-> **权威基线**：`VERSION = 2.2.0`（`607fb40`）
+> **权威基线**：`VERSION = 2.2.0`（`f25a15d`）
 > **主要源码边界**：`Makefile`、`test/unit/*`、`test/ci/*`、`test/integration/*`、`test/benchmark/*`、`test/fuzz/*`、`test/smoke_test.sh`、`test/functional_test.sh`、`test/qos_classification_test.c`、`.github/workflows/ci.yml`、`docs/testing/Test_Cases.md`、`docs/development/Performance_Testing.md`、`docs/development/Module_Developer_Guide.md`、`docs/development/QinQ_Module.md`
 >
 > **唯一数据源**：当前仓库源码（`file:line`）；历史测试文档映射见 `docs/spec/SUPERSEDED_MAP.md`。
@@ -16,11 +16,11 @@
 | 层级 | 机制 | 范围 | 前置条件 | 证据 |
 |---|---|---|---|---|
 | 静态编译期 | `_Static_assert` 加编译器 | `rs_abi_meta` 为 48 字节；`rs_ctx.reserved` 是尾部 64 字节并承载 core obs；profile xlate 方向与容量匹配 QinQ UAPI | 宿主机工具链 | `sdk/include/rswitch_abi.h:119`、`sdk/include/rswitch_abi.h:336-339`、`user/loader/profile_parser.c:37-41` |
-| 用户态单元 | 自定义 C 断言，无 BPF 依赖 | Profile parser，25 个用例 | 已构建 `test_profile_parser`、`etc/profiles` | `test/unit/test_profile_parser.c:1-9`、`test/unit/test_profile_parser.c:986-1010` |
+| 用户态单元 | 自定义 C 断言，无 BPF 依赖 | Profile parser，39 个用例 | 已构建 `test_profile_parser`、`etc/profiles` | `test/unit/test_profile_parser.c:1-9`、`test/unit/test_profile_parser.c:986-1010` |
 | 基于 `BPF_PROG_TEST_RUN` 的 BPF 单元 | 加载对象、填充 Map、运行单个程序 | Dispatcher、12 个模块、ACL LPM runner、egress_qinq 加载与 Map 检查 | root、libbpf、内核 BPF | `test/unit/run_tests.sh:57-101`、`test/unit/test_qinq.c:254-289` |
 | CI BPF harness | 共享 `rs_test` runner | dispatcher、vlan、route、ACL、性能 baseline | root、已构建对象 | `test/ci/test_dispatcher_bpf.c:43-177`、`test/unit/test_acl_bpf.c:64-136`、`Makefile:637-648` |
 | 集成测试 | veth、netns、loader、pin Map、CLI | `run_all.sh` 中 7 个套件、installer 测试、QinQ CLI smoke | root、iproute2、bpftool、tcpdump、python3 | `test/integration/run_all.sh:27-33`、`test/integration/lib.sh:38-100` |
-| QinQ devmap 数据面 e2e | AF_PACKET 注入/抓包、devmap redirect、unshared netns | `egress_qinq` 21 个向量 | root、`CONFIG_NET_NS`、veth native XDP、iproute2 | `test/integration/run_qinq_e2e.sh:4-31`、`test/integration/test_qinq_egress_redirect.c:4-68` |
+| QinQ devmap 数据面 e2e | AF_PACKET 注入/抓包、devmap redirect、unshared netns | `egress_qinq` 36 个向量 | root、`CONFIG_NET_NS`、veth native XDP、iproute2 | `test/integration/run_qinq_e2e.sh:4-31`、`test/integration/test_qinq_egress_redirect.c:4-68` |
 | Smoke、functional、CLI | Shell 与工具检查 | ELF/BTF/metadata、rsvlanctl QinQ、在线 ACL/mirror Map | root、工具、运行中的交换机（functional） | `test/smoke_test.sh:41-169`、`test/functional_test.sh:46-224`、`test/integration/test_rsvlanctl_qinq.sh:121-293` |
 | Fuzz | 自定义 xorshift 输入，经 `BPF_PROG_TEST_RUN` 执行 | `acl_filter`，默认 10000 次迭代 | root、ACL 对象 | `test/fuzz/fuzz_modules.c:167-301` |
 | 性能 | BPF test-run 延迟与 shell benchmark 骨架 | Dispatcher bypass 延迟；shell benchmark 基本为占位实现 | root、dispatcher 对象 | `test/ci/test_perf_baseline.c:101-249`、`test/benchmark/bench_latency.sh:10-21` |
@@ -72,7 +72,7 @@ flowchart TB
 | `make test-bpf` | root、BPF 对象 | 构建并运行 `test_acl_bpf`、`test_dispatcher_bpf`、`test_vlan_bpf`、`test_route_bpf`；写入 `build/` 下 JUnit XML | 使用 `sudo`；无服务停止或 bpffs 清理包装 | `Makefile:637-642` |
 | `make test-ci` | 构建依赖 | 只构建 `test_dispatcher_bpf`、`test_vlan_bpf`、`test_route_bpf`；打印手动运行命令 | 不构建 `test_acl_bpf` 或 `test_perf_baseline`，也不运行任何测试 | `Makefile:644-648` |
 | `make fuzz` | root、已构建 ACL 对象 | 构建 `fuzz_modules` 并运行 10000 次 `acl_filter` 迭代 | 加载对象；不是 libFuzzer；出现 crash、无效 retval 或 Map health 错误时退出 1 | `Makefile:650-652`、`test/fuzz/fuzz_modules.c:236-301` |
-| `make test-qinq-e2e` | root 或 sudo、`CONFIG_NET_NS`、veth、veth 上的 native XDP、iproute2 | 构建 harness、redirect shim 与 `egress_qinq.bpf.o`；在 unshared netns 中运行 21 个向量 | 隔离：加载前清空 Map pin path，不接触真实 NIC，不写入 `/sys/fs/bpf`，不执行 `rm /sys/fs/bpf/*`；退出码 0/1/2 | `Makefile:596-618`、`test/integration/run_qinq_e2e.sh:4-31`、`test/integration/test_qinq_egress_redirect.c:4-68` |
+| `make test-qinq-e2e` | root 或 sudo、`CONFIG_NET_NS`、veth、veth 上的 native XDP、iproute2 | 构建 harness、redirect shim 与 `egress_qinq.bpf.o`；在 unshared netns 中运行 36 个向量 | 隔离：加载前清空 Map pin path，不接触真实 NIC，不写入 `/sys/fs/bpf`，不执行 `rm /sys/fs/bpf/*`；退出码 0/1/2 | `Makefile:596-618`、`test/integration/run_qinq_e2e.sh:4-31`、`test/integration/test_qinq_egress_redirect.c:4-68` |
 | `make test-qinq-cli` | root 或 sudo、bpftool、python3、unshare、ip、已构建 rsvlanctl 与 qinq 对象 | 在私有 mount 加 net namespace、新的 bpffs 与一对 veth 中运行 66 项 CLI/Map 检查 | 隔离：不触碰真实 `/sys/fs/bpf`；退出码 0/1/2 | `Makefile:620-624`、`test/integration/test_rsvlanctl_qinq.sh:1-25`、`test/integration/test_rsvlanctl_qinq.sh:121-293` |
 | `make integration-test`（`sudo bash test/integration/run_all.sh`） | root、已构建二进制/对象、iproute2、bpftool、tcpdump、python3；scapy 可选 | 运行 7 个 shell 套件：loader、profiles、pipeline、hot-reload、VLAN、ACL、route | 破坏性：`cleanup_bpf` 删除 `/sys/fs/bpf/rs_*`、`acl_*`、`mirror_*`、`rs_test`、`test_progs`；创建 netns、veth 对、pcap；BPF 加载受限时 skip | `Makefile:654-656`、`test/integration/run_all.sh:27-39`、`test/integration/lib.sh:224-230` |
 | `bash test/integration/test_install.sh` | 已构建仓库文件；无 root 检查 | 检查 5 个 installer profile、`RSWITCH_PROFILE`、case 映射、fallback、name/ingress 字段 | 未被 `run_all.sh` 调用；未覆盖 `l2-qinq.yaml` | `test/integration/test_install.sh:17-74` |
@@ -173,7 +173,7 @@ CI 不执行 `test/unit/run_tests.sh`、`test_profile_parser`、`make integratio
 | rsvlanctl smoke 输出 | `[PASS]`/`[FAIL]`/`[BLOCKED]`，末尾 `PASS passed, FAIL failed` | 终端日志；退出码 0/1/2 | `test/integration/test_rsvlanctl_qinq.sh:49-63`、`test/integration/test_rsvlanctl_qinq.sh:289-293` |
 | Fuzz 报告 | 对象、程序、seed、完成迭代数、唯一返回值、anomalies | 终端日志；退出码 0/1 | `test/fuzz/fuzz_modules.c:289-301` |
 | Benchmark 产物 | `test/benchmark/results/` 下 JSON；CI 中 build 产物保留 1 天、perf 保留 30 天 | 本地结果目录与 CI artifact | `test/benchmark/lib_bench.sh:14-38`、`.github/workflows/ci.yml:70-77`、`.github/workflows/ci.yml:229-236` |
-| Profile parser 输出 | `[RUN ]`/`[PASS]`、负向用例的 parser error 日志、`25/25 tests passed` | 终端日志；拒绝类用例中的 error 属于预期 | `test/unit/test_profile_parser.c:77-90`、`test/unit/test_profile_parser.c:1012` |
+| Profile parser 输出 | `[RUN ]`/`[PASS]`、负向用例的 parser error 日志、`39/39 tests passed` | 终端日志；拒绝类用例中的 error 属于预期 | `test/unit/test_profile_parser.c:77-90`、`test/unit/test_profile_parser.c:1012` |
 
 ## 8. 测试
 
@@ -183,8 +183,8 @@ CI 不执行 `test/unit/run_tests.sh`、`test_profile_parser`、`make integratio
 |---|---|---|
 | 干净构建 | 30 个 BPF 对象（2 core 加 28 modules） | `build/bpf/*.bpf.o` 计数为 30；公式 `Makefile:85-88`、`Makefile:120` |
 | 单元套件 | 14 个分节全部通过（12 个无条件分节加可选 ACL BPF 与 egress_qinq） | 近期运行快照；`test/unit/run_tests.sh:57-101`；14 节要求 `build/test_acl_bpf` 存在 |
-| Profile parser | 25/25 tests passed | 重新运行 `./build/test_profile_parser`；`test/unit/test_profile_parser.c:986-1010` |
-| QinQ e2e redirect | 394 assertions passed、0 failed、21/21 vectors clean（18 个 frame、3 个 drop） | 重新运行 `make test-qinq-e2e`；向量 `test/integration/test_qinq_egress_redirect.c:531-765`，汇总 `:1474-1479` |
+| Profile parser | 39/39 tests passed | 重新运行 `./build/test_profile_parser`；`test/unit/test_profile_parser.c:986-1010` |
+| QinQ e2e redirect | 685 assertions passed、0 failed、36/36 vectors clean（36 个向量） | 重新运行 `make test-qinq-e2e`；向量 `test/integration/test_qinq_egress_redirect.c:531-765`，汇总 `:1474-1479` |
 | rsvlanctl QinQ smoke | 66 passed、0 failed | 重新运行 `bash test/integration/test_rsvlanctl_qinq.sh`；`test/integration/test_rsvlanctl_qinq.sh:186-293` |
 | 测试清单 | 15 个单元 C 测试文件、4 个 CI C 文件、`run_all.sh` 中 7 个套件、21 个 e2e 向量、4 个 fuzz seed 文件 | `test/unit/test_*.c`、`test/ci/*.c`、`test/integration/run_all.sh:27-33`、`test/fuzz/fuzz_corpus/` |
 
@@ -208,7 +208,7 @@ CI 不执行 `test/unit/run_tests.sh`、`test_profile_parser`、`make integratio
 | `test_mirror`（`test/unit/test_mirror.c`） | Mirror | 3 个用例：无 port config pass-through、ingress PCAP session、filter mismatch skip | 无 egress mirror 或多 session | `test/unit/test_mirror.c:207-358`、`test/unit/run_tests.sh:92` |
 | `test_qinq`（`test/unit/test_qinq.c`） | QinQ 入向 | 36 个用例：I1-I9 double-tag 检查；P1/P1b/P2-P8 push/drop 与 metadata；A1-A8 TPID；B1-B8 translation/range/membership；C1-C2 PCP/DEI/ECN | Map 手工填充；不覆盖 loader profile 路径；断言 `data_out` 字节与 `rs_ctx` | `test/unit/test_qinq.c:499-2082`、`test/unit/test_qinq.c:2094-2129`、`test/unit/run_tests.sh:95` |
 | `test_egress_qinq`（`test/unit/test_egress_qinq.c`） | egress_qinq 加载与 Map 契约 | 7 个用例：E0 load、E1 type 与 attach、E2 config Map shape、E3 依赖 Map、E4 test-run 尝试接受 `-EINVAL`、E5 TPID/xlate shape 与容量、E6 round-trip | 不执行 tag rewrite；devmap 不支持 `BPF_PROG_TEST_RUN`；rewrite 由 e2e 覆盖 | `test/unit/test_egress_qinq.c:4-26`、`test/unit/test_egress_qinq.c:70-327`、`test/unit/run_tests.sh:98-99` |
-| `test_profile_parser`（`test/unit/test_profile_parser.c`） | 用户态 profile parser | 25 个用例：defaults、null args、5 个旧 profile、l2-qinq profile、port_defaults、VLAN 模式、DHCP snooping、TPID 接受/拒绝/隔离、xlate 合法/引号/畸形/自映射/重复/port_defaults/长行/回滚 | 不被 `run_tests.sh` 运行；无 `extends`、aux hooks、模块映射字段、pin namespace、management、VOQd、`vlans:` 解析；parser 测试位于此处而非 `test/test_profile_parser.c` | `test/unit/test_profile_parser.c:986-1010`、`test/unit/test_profile_parser.c:294-314`、`test/unit/test_profile_parser.c:941-964` |
+| `test_profile_parser`（`test/unit/test_profile_parser.c`） | 用户态 profile parser | 39 个用例：defaults、null args、5 个旧 profile、l2-qinq profile、port_defaults、VLAN 模式、DHCP snooping、TPID 接受/拒绝/隔离、xlate 合法/引号/畸形/自映射/重复/port_defaults/长行/回滚 | 不被 `run_tests.sh` 运行；无 `extends`、aux hooks、模块映射字段、pin namespace、management、VOQd、`vlans:` 解析；parser 测试位于此处而非 `test/test_profile_parser.c` | `test/unit/test_profile_parser.c:986-1010`、`test/unit/test_profile_parser.c:294-314`、`test/unit/test_profile_parser.c:941-964` |
 
 ### 8.3 CI BPF 与性能测试清单
 
@@ -232,7 +232,8 @@ CI 不执行 `test/unit/run_tests.sh`、`test_profile_parser`、`make integratio
 | `test_acl_rules.sh` | ACL 数据路径 | 加载 ACL、写入 Map、观察 allow flow、deny flow 丢弃、ACL drop 计数递增 | 引用活跃 profile 中不存在的 `firewall.yaml`；挂载不完整时许多检查 skip | `test/integration/test_acl_rules.sh:33-103` |
 | `test_route_forwarding.sh` | Route 数据路径 | 加载 route、启用 route_cfg、route miss 丢弃与计数递增、forwarding 探测 | 引用活跃 profile 中不存在的 `l3.yaml`；forwarding 检查占位可能 skip | `test/integration/test_route_forwarding.sh:33-102` |
 | `test_install.sh` | Installer profile chooser | 5 个 installer profile 存在、`RSWITCH_PROFILE` 支持、case 映射、fallback、name/ingress 字段 | 未被 `run_all.sh` 调用；不检查 `l2-qinq.yaml` | `test/integration/test_install.sh:17-75` |
-| `test_qinq_egress_redirect.c` 加 `run_qinq_e2e.sh`、`qinq_redirect_ingress.bpf.c` | `egress_qinq` devmap 数据面 | 21 个向量、394 条断言：18 个 frame 向量加 3 个 drop；rewrite、TPID、translation、PCP/DEI、ctx metadata、pass-through、fail-closed | 测试 shim 经 devmap redirect；非完整 loader/pipeline；隔离 netns；不在 `run_all.sh` | `test/integration/test_qinq_egress_redirect.c:4-68`、`test/integration/test_qinq_egress_redirect.c:531-765`、`test/integration/qinq_redirect_ingress.bpf.c:1-66` |
+| `test_rsvlanctl_qinq.sh` | rsvlanctl QinQ CLI | 175 条断言：set/show/del-qinq、--outer-tpid、--kind c/s Map、--untagged-* 开通、del-qinq 清理 | 使用隔离 dummy netns/veth 的测试；不在 `make test` 中 | `test/integration/test_rsvlanctl_qinq.sh` |
+| `test_qinq_egress_redirect.c` 加 `run_qinq_e2e.sh`、`qinq_redirect_ingress.bpf.c` | `egress_qinq` devmap 数据面 | 36 个向量、685 条断言：覆盖 TPID、C/S 翻译、PCP/DEI 与 routed/stripped 重建；rewrite、TPID、translation、PCP/DEI、ctx metadata、pass-through、fail-closed | 测试 shim 经 devmap redirect；非完整 loader/pipeline；隔离 netns；不在 `run_all.sh` | `test/integration/test_qinq_egress_redirect.c:4-68`、`test/integration/test_qinq_egress_redirect.c:531-765`、`test/integration/qinq_redirect_ingress.bpf.c:1-66` |
 | `test_rsvlanctl_qinq.sh` | rsvlanctl QinQ CLI | 66 项检查：set/show/del qinq、outer TPID 取值与拒绝、Map 内容、ingress/egress translation 条目、非法参数、重置 vlan_mode | 私有 mount 与 net namespace；需要 bpftool、python3、unshare；不在 `run_all.sh` | `test/integration/test_rsvlanctl_qinq.sh:1-25`、`test/integration/test_rsvlanctl_qinq.sh:186-293` |
 | `test/smoke_test.sh` | 模块产物 smoke | 4 个模块存在、BTF、metadata、sections、rswitchctl 帮助、Map 打开失败时优雅报错、大小检查、CO-RE inspect | 只覆盖 ACL、mirror、VLAN、egress_vlan；不执行报文 | `test/smoke_test.sh:41-190` |
 | `test/functional_test.sh` | 在线 ACL/mirror Map | 12 项检查：bpffs、ACL Map、ACL rule add/delete/enable/disable/stats、mirror span/config/enable/stats | 需要运行中的 loader；修改在线 Map；未加载时多数检查 skip | `test/functional_test.sh:46-255` |
@@ -274,6 +275,7 @@ assert_pushed_frame(&out, &pkt, 0x88A8, /* S-tag */ 0x0064, /* C-tag */ 0x000a);
 | 维度 | 覆盖变体 | 断言通道 | 证据 |
 |---|---|---|---|
 | 端口模式与 VLAN 状态 | ACCESS untagged/tagged、TRUNK 允许/不允许、mode OFF、QinQ 与非 QinQ、egress trunk pass-through | retval、`ingress_vlan`、drop/error 字段 | `test/unit/test_vlan.c:199-465`、`test/unit/test_qinq.c:499-1430` |
+| QinQ ABI 2.3 用例 | untagged/priority-tag 自动开通、ingress/egress S-VLAN 翻译、按实际剥离数量计算偏移的 routed/stripped 重建、PCP/DEI 向量矩阵 | `data_out` 标签、ctx 偏移、drop reason | `test/unit/test_qinq.c`、`test/integration/test_qinq_egress_redirect.c` |
 | Tag 栈与 TPID | 单个 0x8100、双层 0x88A8/0x9100/0x9200、零 TPID 默认、stacked 0x8100、untagged、截断报文 | `data_out` tag 字节、TPID/VID/PCP/DEI、offsets | `test/unit/test_qinq.c:1459-1721`、`test/integration/test_qinq_egress_redirect.c:531-765` |
 | C-VLAN range 与 translation | wire 与 internal range 检查、internal membership、identity translation、ingress/egress 方向、错误端口/kind、非法目标 | drop 与 rewrite、`rs_ctx` VLAN 字段 | `test/unit/test_qinq.c:1726-2001`、`test/unit/test_profile_parser.c:607-935` |
 | Metadata 透传 | outer PCP 来自 ctx、outer DEI 来自 wire、inner PCP/DEI 来自 wire、ECN 保持、offset 偏移 | per-CPU `rs_ctx` 回读 | `test/unit/test_qinq.c:2007-2082`、`test/integration/test_qinq_egress_redirect.c:1189-1217` |
@@ -299,10 +301,10 @@ assert_pushed_frame(&out, &pkt, 0x88A8, /* S-tag */ 0x0064, /* C-tag */ 0x000a);
 |---|---|---|---|
 | 1. 干净构建 | `make clean && make vmlinux && make -j$(nproc) all` | 成功；`build/bpf/*.bpf.o` 数量为 30（2 core 加 28 modules） | `Makefile:85-92`、`Makefile:127-150` |
 | 2. 构建单元二进制 | `make test` | 构建 14 个单元二进制 | `Makefile:633-635` |
-| 3. Profile parser | `./build/test_profile_parser` | `25/25 tests passed` | `test/unit/test_profile_parser.c:986-1014` |
+| 3. Profile parser | `./build/test_profile_parser` | `39/39 tests passed` | `test/unit/test_profile_parser.c:986-1014` |
 | 4. 单元套件 | `sudo ./test/unit/run_tests.sh` | 所有分节通过；`build/test_acl_bpf` 存在时为 14 节 | 若需 14 节先通过 `make test-bpf` 或直接目标构建 `test_acl_bpf`；破坏 bpffs | `test/unit/run_tests.sh:7-110`、`Makefile:637-642` |
 | 5. BPF CI harness | `sudo make test-bpf` | 4 个二进制通过；写出 JUnit 文件 | `Makefile:637-642` |
-| 6. QinQ 数据面 | `make test-qinq-e2e` | `394 passed, 0 failed (21/21 vectors clean)` | 隔离 netns；不在 `make test` 中 | `Makefile:616-618`、`test/integration/test_qinq_egress_redirect.c:1474-1479` |
+| 6. QinQ 数据面 | `make test-qinq-e2e` | `685 passed, 0 failed (36/36 vectors clean)` | 隔离 netns；不在 `make test` 中 | `Makefile:616-618`、`test/integration/test_qinq_egress_redirect.c:1474-1479` |
 | 7. QinQ CLI | `make test-qinq-cli` | `66 passed, 0 failed` | 私有 mount 加 net namespace；不在 `make test` 中 | `Makefile:622-624`、`test/integration/test_rsvlanctl_qinq.sh:289-293` |
 | 8. 集成测试（可选） | `make integration-test` | 7 个套件通过 | 破坏 `/sys/fs/bpf` pin；需要 root 与工具 | `test/integration/run_all.sh:27-39`、`test/integration/lib.sh:224-230` |
 | 9. Fuzz（可选） | `make fuzz` | 退出 0，crash、无效 retval、Map health 错误均为零 | 默认对 `acl_filter` 执行 10000 次迭代 | `Makefile:650-652`、`test/fuzz/fuzz_modules.c:289-301` |
@@ -335,7 +337,7 @@ assert_pushed_frame(&out, &pkt, 0x88A8, /* S-tag */ 0x0064, /* C-tag */ 0x000a);
 | `docs/testing/Test_Cases.md:53` 称集成测试有 7 个 shell 脚本 | `run_all.sh` 运行 7 个套件，但 `test/integration/` 还包含 `test_install.sh`、`run_qinq_e2e.sh`、`test_rsvlanctl_qinq.sh` 与 `lib.sh`；并非全部在 run_all 中 | `test/integration/run_all.sh:27-33`、`test/integration/test_install.sh:1-75`、`test/integration/run_qinq_e2e.sh:1-31`、`test/integration/test_rsvlanctl_qinq.sh:1-293` |
 | `docs/development/Performance_Testing.md:9,68-80,109-123` 称 baseline 在 CI 运行、`make test-ci` 会构建它，并描述基于 repeat 的测量 | CI job 存在但没有 Makefile 规则构建 `test_perf_baseline`；`make test-ci` 构建 3 个 CI BPF 二进制；`perf_run_batch` 循环 10000 次单次 `rs_test_run`；`perf-baseline` job 按当前写法不可构建 | `test/ci/test_perf_baseline.c:31-45`、`test/ci/test_perf_baseline.c:66-95`、`Makefile:644-648`、`.github/workflows/ci.yml:194-236` |
 | `docs/development/Performance_Testing.md:138-167` 给出调用 `perf_run_batch` 的新测试示例；文档未提及独立的 `test/benchmark` shell 骨架及其过时默认 profile | shell 骨架不是 CI baseline；`test/benchmark` 默认使用不存在的 profile 名，并把 profile 校验时间记录为 latency | `test/benchmark/lib_bench.sh:9-12`、`test/benchmark/bench_throughput.sh:48-74` |
-| `docs/development/QinQ_Module.md:89,91,180` 称非默认 TPID、translation、PCP/DEI 透传、profile key 与 rsvlanctl 命令均无测试，e2e case 3 过时 | `test_qinq` 现有 36 个用例，含 A1-A8 TPID、B1-B8 translation、C1-C2 PCP/DEI；e2e case 3 期望 inner PCP 保持 1 且 outer PCP 跟随 ctx；parser 与 rsvlanctl 测试覆盖对应 key 与命令 | `test/unit/test_qinq.c:1459-2082`、`test/integration/test_qinq_egress_redirect.c:553-562`、`test/unit/test_profile_parser.c:480-964`、`test/integration/test_rsvlanctl_qinq.sh:186-293` |
+| `docs/development/QinQ_Module.md` 与旧 Backlog 备注可能仍在描述 2.3 之前的缺口 | `test_qinq` 现有 53 个用例（I/P/A/B/C/S1-S7 系列），e2e 有 36 个向量 / 685 条断言（含 S-VLAN 翻译与 routed/stripped 重建），profile parser 39/39，`test_rsvlanctl_qinq.sh` 175 条断言 | `test/unit/test_qinq.c`、`test/integration/test_qinq_egress_redirect.c`、`test/unit/test_profile_parser.c`、`test/integration/test_rsvlanctl_qinq.sh` |
 | `docs/development/Module_Developer_Guide.md:593-640` 覆盖 debug、Map、程序与 pipeline 检查，但没有单元测试编写流程；第 108 行称不支持 stage override | 补充第 8.5 节的测试模式；loader 会解析并应用 stage override（entry 的 `stage:` 字段） | `docs/development/Module_Developer_Guide.md:593-640`、`docs/development/Module_Developer_Guide.md:108`、`docs/spec/en/06-CONFIGURATION-AND-PROFILE-SCHEMA.md:126-132` |
 | `docs/spec/SUPERSEDED_MAP.md:29,45` 仍写 5 个活跃 profile，并在 Test_Cases 行提及旧计数 | 使用本规范与第 8.2 节作为当前计数：6 个活跃 profile、28 个模块、15 个单元测试源文件 | `etc/profiles/*.yaml`、`test/unit/test_*.c`、`docs/spec/en/05-MODULE-CATALOG-AND-STAGES.md:14` |
 

@@ -1,6 +1,6 @@
 # 07. Management, Observability, and Tools (`2.2.0`)
 
-> **Authoritative baseline**: `VERSION = 2.2.0` (`607fb40`)
+> **Authoritative baseline**: `VERSION = 2.2.0` (`f25a15d`)
 > **Source scope**: `user/mgmt/`, `web/`, `user/tools/`, `user/ctl/`, `user/exporter/`, `user/telemetry/`, `user/events/`, `user/sflow/`, `user/voqd/`, `user/loader/rswitch_loader.c`, `sdk/include/rswitch_obs.h`, `sdk/include/rswitch_maps.h`, `sdk/include/rswitch_abi.h`, `bpf/diag/`, `etc/systemd/`, `Makefile`
 >
 > **Single source of truth**: current repository source (`file:line`); legacy documents are tracked in `docs/spec/SUPERSEDED_MAP.md`.
@@ -285,7 +285,7 @@ L0 instrumentation is always on: modules call `RS_OBS_STAGE_HIT`, `RS_RECORD_DRO
 
 | Observation surface | Data product | Details | Evidence |
 |---|---|---|---|
-| Pipeline ABI and inventory | `/sys/fs/bpf/rs_meta`, `/run/rswitch/pipeline_manifest.json` | ABI 2.2, capability mask, version string; ingress and egress slots, module names, stages, program IDs, interfaces and XDP modes | `user/loader/rswitch_loader.c:982-1010`, `user/loader/rswitch_loader.c:3305-3448`, `sdk/include/rswitch_abi.h:56-96` |
+| Pipeline ABI and inventory | `/sys/fs/bpf/rs_meta`, `/run/rswitch/pipeline_manifest.json` | ABI 2.3, capability mask, version string; ingress and egress slots, module names, stages, program IDs, interfaces and XDP modes | `user/loader/rswitch_loader.c:982-1010`, `user/loader/rswitch_loader.c:3305-3448`, `sdk/include/rswitch_abi.h:56-96` |
 | `rswitch-prometheus` families | Counters and gauges | `rswitch_port_rx/tx_packets_total`, bytes, drop/error; `rswitch_module_packets_*` and bytes; `rswitch_voqd_mode`, `rswitch_voqd_queue_depth`; `rswitch_mac_table_entries`, `rswitch_vlan_count`, `rswitch_uptime_seconds`, `rswitch_info`; `rswitch_obs_stage_packets_total`, `rswitch_obs_stage_bytes_total`, `rswitch_drop_reason_total`, `rswitch_profile_stage_hit_total`, `rswitch_obs_config` | `user/exporter/prometheus_exporter.c:106-139`, `user/exporter/prometheus_exporter.c:766-897` |
 | `rswitch-telemetry` families | Counters and gauges | `rswitch_rx_packets`, `rswitch_rx_bytes`, `rswitch_voqd_mode`, `rswitch_voqd_failovers`, `rswitch_cpu_percent`, `rswitch_memory_mb`, `rswitch_obs_config_level`, `rswitch_obs_config_sample_ppm`, `rswitch_obs_config_event_mask`, `rswitch_obs_config_burst_limit`, `rswitch_top_drop_packets` | `user/telemetry/telemetry.c:444-531` |
 | Event stream | `rs_event_bus` | Multiple readers receive the same events; `mgmtd` persists audit and BPF event rows and broadcasts over `/api/ws`; `rswitch-events`, `rswitch-sflow`, and `rswitchctl dev trace` are additional consumers | `user/mgmt/mgmtd.c:2087-2113`, `user/events/event_consumer.c:121-139`, `user/sflow/sflow_export.c:645-659`, `user/ctl/rswitchctl_dev.c:661-703` |

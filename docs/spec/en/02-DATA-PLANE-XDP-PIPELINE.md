@@ -1,9 +1,9 @@
 # 02. Data Plane and XDP Pipeline (`2.2.0`)
 
-> **Authoritative baseline**: `VERSION = 2.2.0` (`607fb40`)
+> **Authoritative baseline**: `VERSION = 2.2.0` (`f25a15d`)
 > **Source scope**: `bpf/core/dispatcher.bpf.c`, `bpf/core/egress.bpf.c`, `bpf/include/rswitch_parsing.h`, `bpf/include/parsing_helpers.h`, `sdk/include/rswitch_abi.h`, `sdk/include/rswitch_helpers.h`, `bpf/core/map_defs.h`, `bpf/core/uapi.h`, `bpf/modules/*.bpf.c`, `user/loader/rswitch_loader.c`
 >
-> **Single source of truth**: `sdk/include/rswitch_abi.h` (ABI 2.2 layouts), `bpf/core/dispatcher.bpf.c`, `bpf/core/egress.bpf.c`, and `user/loader/rswitch_loader.c` (pipeline assembly)
+> **Single source of truth**: `sdk/include/rswitch_abi.h` (ABI 2.3 layouts), `bpf/core/dispatcher.bpf.c`, `bpf/core/egress.bpf.c`, and `user/loader/rswitch_loader.c` (pipeline assembly)
 
 ---
 
@@ -11,7 +11,7 @@
 
 ## 1. Overview
 
-rSwitch processes packets through two tail-call pipelines on XDP: an ingress pipeline entered by `rswitch_dispatcher` and an egress pipeline entered by the devmap hook `rswitch_egress`. The loader discovers module metadata from ELF, sorts ingress modules by stage into consecutive `rs_progs` slots from 0 and egress modules into descending slots from 255 with a linked list in `rs_prog_chain`. All modules share a per-CPU `rs_ctx` (ABI 2.2, 144 bytes) carrying parsed offsets, VLAN/QoS metadata, forwarding decisions, and drop state. This document defines parsing, slot semantics, stage order, packet paths, context layout, drop recording, manifest output, failure handling, and tests.
+rSwitch processes packets through two tail-call pipelines on XDP: an ingress pipeline entered by `rswitch_dispatcher` and an egress pipeline entered by the devmap hook `rswitch_egress`. The loader discovers module metadata from ELF, sorts ingress modules by stage into consecutive `rs_progs` slots from 0 and egress modules into descending slots from 255 with a linked list in `rs_prog_chain`. All modules share a per-CPU `rs_ctx` (ABI 2.3, 144 bytes) carrying parsed offsets, VLAN/QoS metadata, forwarding decisions, and drop state. This document defines parsing, slot semantics, stage order, packet paths, context layout, drop recording, manifest output, failure handling, and tests.
 
 ## 2. Architecture
 
@@ -143,9 +143,9 @@ flowchart TD
 
 ## 4. Data Structures
 
-### 4.1 `rs_ctx` and `rs_layers` Layout (ABI 2.2)
+### 4.1 `rs_ctx` and `rs_layers` Layout (ABI 2.3)
 
-ABI version is `2.2` (`RS_ABI_VERSION_MAJOR = 2`, `RS_ABI_VERSION_MINOR = 2`) (`sdk/include/rswitch_abi.h:56-61`). Offsets below are bytes from the start of each struct; `rs_ctx` is 144 bytes and `rs_layers` is 36 bytes (`sdk/include/rswitch_abi.h:270-339`).
+ABI version is `2.3` (`RS_ABI_VERSION_MAJOR = 2`, `RS_ABI_VERSION_MINOR = 3`) (`sdk/include/rswitch_abi.h:56-61`). Offsets below are bytes from the start of each struct; `rs_ctx` is 144 bytes and `rs_layers` is 36 bytes (`sdk/include/rswitch_abi.h:270-339`).
 
 | Structure / field | Type / size | Offset | Meaning | Evidence |
 |---|---|---|---|---|

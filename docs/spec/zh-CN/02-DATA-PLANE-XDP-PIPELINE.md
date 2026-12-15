@@ -1,9 +1,9 @@
 # 02. 数据平面与 XDP 流水线（`2.2.0`）
 
-> **权威基线**：`VERSION = 2.2.0`（`607fb40`）
+> **权威基线**：`VERSION = 2.2.0`（`f25a15d`）
 > **主要源码边界**：`bpf/core/dispatcher.bpf.c`、`bpf/core/egress.bpf.c`、`bpf/include/rswitch_parsing.h`、`bpf/include/parsing_helpers.h`、`sdk/include/rswitch_abi.h`、`sdk/include/rswitch_helpers.h`、`bpf/core/map_defs.h`、`bpf/core/uapi.h`、`bpf/modules/*.bpf.c`、`user/loader/rswitch_loader.c`
 >
-> **唯一数据源**：`sdk/include/rswitch_abi.h`（ABI 2.2 布局）、`bpf/core/dispatcher.bpf.c`、`bpf/core/egress.bpf.c`、`user/loader/rswitch_loader.c`（流水线组装）
+> **唯一数据源**：`sdk/include/rswitch_abi.h`（ABI 2.3 布局）、`bpf/core/dispatcher.bpf.c`、`bpf/core/egress.bpf.c`、`user/loader/rswitch_loader.c`（流水线组装）
 
 ---
 
@@ -11,7 +11,7 @@
 
 ## 1. 概述
 
-rSwitch 通过 XDP 上的两条 tail-call 流水线处理报文：入向流水线由 `rswitch_dispatcher` 进入，出向流水线由 devmap hook `rswitch_egress` 进入。Loader 从 ELF 读取模块元数据，按 stage 排序，将入向模块放入从 0 开始连续递增的 `rs_progs` slot，并将出向模块放入从 255 开始递减的 slot，同时在 `rs_prog_chain` 中建立链表。所有模块共享 per-CPU `rs_ctx`（ABI 2.2，144 字节），保存解析偏移、VLAN/QoS 元数据、转发决策与丢弃状态。本文定义解析流程、slot 语义、Stage 顺序、报文路径、上下文布局、丢弃记录、manifest 输出、失败处理与测试。
+rSwitch 通过 XDP 上的两条 tail-call 流水线处理报文：入向流水线由 `rswitch_dispatcher` 进入，出向流水线由 devmap hook `rswitch_egress` 进入。Loader 从 ELF 读取模块元数据，按 stage 排序，将入向模块放入从 0 开始连续递增的 `rs_progs` slot，并将出向模块放入从 255 开始递减的 slot，同时在 `rs_prog_chain` 中建立链表。所有模块共享 per-CPU `rs_ctx`（ABI 2.3，144 字节），保存解析偏移、VLAN/QoS 元数据、转发决策与丢弃状态。本文定义解析流程、slot 语义、Stage 顺序、报文路径、上下文布局、丢弃记录、manifest 输出、失败处理与测试。
 
 ## 2. 架构
 
@@ -143,9 +143,9 @@ flowchart TD
 
 ## 4. 数据结构
 
-### 4.1 `rs_ctx` 与 `rs_layers` 布局（ABI 2.2）
+### 4.1 `rs_ctx` 与 `rs_layers` 布局（ABI 2.3）
 
-ABI 版本为 `2.2`（`RS_ABI_VERSION_MAJOR = 2`、`RS_ABI_VERSION_MINOR = 2`）（`sdk/include/rswitch_abi.h:56-61`）。以下偏移均为相对结构体起始的字节偏移；`rs_ctx` 为 144 字节，`rs_layers` 为 36 字节（`sdk/include/rswitch_abi.h:270-339`）。
+ABI 版本为 `2.2`（`RS_ABI_VERSION_MAJOR = 2`、`RS_ABI_VERSION_MINOR = 3`）（`sdk/include/rswitch_abi.h:56-61`）。以下偏移均为相对结构体起始的字节偏移；`rs_ctx` 为 144 字节，`rs_layers` 为 36 字节（`sdk/include/rswitch_abi.h:270-339`）。
 
 | 结构 / 字段 | 类型 / 大小 | 偏移 | 含义 | 证据 |
 |---|---|---|---|---|
